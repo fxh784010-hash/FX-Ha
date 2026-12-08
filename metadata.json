@@ -1,0 +1,6 @@
+{
+  "name": "FX OPEN WORLD",
+  "description": "A playable 3D procedural open-world exploration game built with Three.js and WebGL for desktop and Android browsers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
