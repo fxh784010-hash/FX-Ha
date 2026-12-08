@@ -7,7 +7,6 @@ import {
   desertFactorAt,
   forestFactorAt,
   groundHeightAt,
-  groundNormalAt,
   roadInfoAt,
   slopeAngleAt,
   terrainColorAt,
@@ -30,6 +29,32 @@ interface ChunkData {
 
 const _dummy = new THREE.Object3D();
 const _color = new THREE.Color();
+const _sharedIndexCache = new Map<number, THREE.BufferAttribute>();
+
+function getSharedChunkIndex(segs: number): THREE.BufferAttribute {
+  const cached = _sharedIndexCache.get(segs);
+  if (cached) return cached;
+  const stride = segs + 1;
+  const indices = new Uint16Array(segs * segs * 6);
+  let ptr = 0;
+  for (let iz = 0; iz < segs; iz++) {
+    for (let ix = 0; ix < segs; ix++) {
+      const a = iz * stride + ix;
+      const b = a + 1;
+      const c = (iz + 1) * stride + ix;
+      const d = c + 1;
+      indices[ptr++] = a;
+      indices[ptr++] = c;
+      indices[ptr++] = b;
+      indices[ptr++] = b;
+      indices[ptr++] = c;
+      indices[ptr++] = d;
+    }
+  }
+  const attr = new THREE.BufferAttribute(indices, 1);
+  _sharedIndexCache.set(segs, attr);
+  return attr;
+}
 
 function chunkKey(cx: number, cz: number): string {
   return `${cx},${cz}`;
@@ -41,12 +66,16 @@ export class WorldChunkManager {
   private props: PropGeometryLibrary;
   private chunks = new Map<string, ChunkData>();
   private terrainMat: THREE.MeshStandardMaterial;
+  private lowTerrainMat: THREE.MeshLambertMaterial;
   private asphaltMat: THREE.MeshStandardMaterial;
   private dirtMat: THREE.MeshStandardMaterial;
   private lastCenterCx = 999999;
   private lastCenterCz = 999999;
   private foliageMult = 1;
   private lodHighDist = 80;
+  private shadowsEnabled = true;
+  private highSegs = 26;
+  private lowSegs = 12;
 
   constructor(
     scene: THREE.Scene,
@@ -57,8 +86,7 @@ export class WorldChunkManager {
     this.scene = scene;
     this.textures = textures;
     this.props = props;
-    this.foliageMult = settings.foliageMultiplier;
-    this.lodHighDist = settings.lodHighDistance;
+    this.applySettingsFlags(settings);
 
     this.terrainMat = new THREE.MeshStandardMaterial({
       vertexColors: true,
@@ -67,6 +95,10 @@ export class WorldChunkManager {
       bumpMap: textures.terrainBump,
       bumpScale: 0.14,
       roughnessMap: textures.terrainRoughness,
+    });
+
+    this.lowTerrainMat = new THREE.MeshLambertMaterial({
+      vertexColors: true,
     });
 
     this.asphaltMat = new THREE.MeshStandardMaterial({
@@ -90,15 +122,30 @@ export class WorldChunkManager {
     });
   }
 
+  private applySettingsFlags(settings: GraphicsSettings): void {
+    this.foliageMult = settings.foliageMultiplier;
+    this.lodHighDist = settings.lodHighDistance;
+    this.shadowsEnabled = settings.shadowsEnabled;
+    const isLite = settings.preset === 'low' || settings.preset === 'medium';
+    this.highSegs = isLite ? 20 : 26;
+    this.lowSegs = isLite ? 10 : 12;
+  }
+
   public initializeAround(x: number, z: number, settings: GraphicsSettings): void {
+    this.applySettingsFlags(settings);
     this.updateAround(x, z, settings, true);
   }
 
   public rebuildForQuality(x: number, z: number, settings: GraphicsSettings): void {
-    const foliageChanged = Math.abs(this.foliageMult - settings.foliageMultiplier) > 0.05;
-    this.foliageMult = settings.foliageMultiplier;
-    this.lodHighDist = settings.lodHighDistance;
-    if (foliageChanged) {
+    const prevFoliage = this.foliageMult;
+    const prevShadows = this.shadowsEnabled;
+    const prevHighSegs = this.highSegs;
+    this.applySettingsFlags(settings);
+    const needRebuild =
+      Math.abs(prevFoliage - this.foliageMult) > 0.05 ||
+      prevShadows !== this.shadowsEnabled ||
+      prevHighSegs !== this.highSegs;
+    if (needRebuild) {
       for (const chunk of this.chunks.values()) {
         this.unloadChunk(chunk);
       }
@@ -176,12 +223,17 @@ export class WorldChunkManager {
     return list;
   }
 
-  public getCollidersNear(x: number, z: number, range = 24): ColliderCircle[] {
+  public getCollidersNear(
+    x: number,
+    z: number,
+    range = 24,
+    out?: ColliderCircle[],
+  ): ColliderCircle[] {
     const minCx = Math.floor((x - range) / CHUNK_SIZE);
     const maxCx = Math.floor((x + range) / CHUNK_SIZE);
     const minCz = Math.floor((z - range) / CHUNK_SIZE);
     const maxCz = Math.floor((z + range) / CHUNK_SIZE);
-    const result: ColliderCircle[] = [];
+    const result = out ?? [];
 
     for (let cz = minCz; cz <= maxCz; cz++) {
       for (let cx = minCx; cx <= maxCx; cx++) {
@@ -203,11 +255,22 @@ export class WorldChunkManager {
     const disposables: THREE.BufferGeometry[] = [];
     const colliders: ColliderCircle[] = [];
 
-    const segs = lod === 'high' ? 32 : 16;
+    const segs = lod === 'high' ? this.highSegs : this.lowSegs;
     const startX = cx * CHUNK_SIZE;
     const startZ = cz * CHUNK_SIZE;
+    const stepSize = CHUNK_SIZE / segs;
 
-    // 1. Procedural Terrain Grid Geometry
+    // 1. Sample terrain height once per padded grid vertex (eliminates 4x redundant noise evals)
+    const gridW = segs + 3;
+    const heights = new Float32Array(gridW * gridW);
+    for (let gz = 0; gz < gridW; gz++) {
+      const wz = startZ + (gz - 1) * stepSize;
+      for (let gx = 0; gx < gridW; gx++) {
+        const wx = startX + (gx - 1) * stepSize;
+        heights[gz * gridW + gx] = groundHeightAt(wx, wz);
+      }
+    }
+
     const vertCount = (segs + 1) * (segs + 1);
     const positions = new Float32Array(vertCount * 3);
     const normals = new Float32Array(vertCount * 3);
@@ -215,12 +278,26 @@ export class WorldChunkManager {
     const colors = new Float32Array(vertCount * 3);
 
     let vIdx = 0;
+    const invTwoStep = 1 / (2 * stepSize);
     for (let iz = 0; iz <= segs; iz++) {
-      const wz = startZ + (iz / segs) * CHUNK_SIZE;
+      const wz = startZ + iz * stepSize;
+      const gz = iz + 1;
       for (let ix = 0; ix <= segs; ix++) {
-        const wx = startX + (ix / segs) * CHUNK_SIZE;
-        const wy = groundHeightAt(wx, wz);
-        const [nx, ny, nz] = groundNormalAt(wx, wz, 0.8);
+        const wx = startX + ix * stepSize;
+        const gx = ix + 1;
+        const wy = heights[gz * gridW + gx];
+        const hL = heights[gz * gridW + (gx - 1)];
+        const hR = heights[gz * gridW + (gx + 1)];
+        const hD = heights[(gz - 1) * gridW + gx];
+        const hU = heights[(gz + 1) * gridW + gx];
+
+        const dx = (hR - hL) * invTwoStep;
+        const dz = (hU - hD) * invTwoStep;
+        const nLen = Math.hypot(-dx, 1, -dz) || 1;
+        const nx = -dx / nLen;
+        const ny = 1 / nLen;
+        const nz = -dz / nLen;
+
         const [cr, cg, cb] = terrainColorAt(wx, wz, wy, ny);
 
         positions[vIdx * 3] = wx;
@@ -241,39 +318,27 @@ export class WorldChunkManager {
       }
     }
 
-    const indices: number[] = [];
-    const stride = segs + 1;
-    for (let iz = 0; iz < segs; iz++) {
-      for (let ix = 0; ix < segs; ix++) {
-        const a = iz * stride + ix;
-        const b = a + 1;
-        const c = (iz + 1) * stride + ix;
-        const d = c + 1;
-        indices.push(a, c, b);
-        indices.push(b, c, d);
-      }
-    }
-
     const terrainGeo = new THREE.BufferGeometry();
     terrainGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
     terrainGeo.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
     terrainGeo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
     terrainGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-    terrainGeo.setIndex(indices);
+    terrainGeo.setIndex(getSharedChunkIndex(segs));
     terrainGeo.computeBoundingSphere();
     disposables.push(terrainGeo);
 
-    const terrainMesh = new THREE.Mesh(terrainGeo, this.terrainMat);
-    terrainMesh.receiveShadow = true;
+    const activeTerrainMat = this.shadowsEnabled ? this.terrainMat : this.lowTerrainMat;
+    const terrainMesh = new THREE.Mesh(terrainGeo, activeTerrainMat);
+    terrainMesh.receiveShadow = this.shadowsEnabled;
     terrainMesh.castShadow = false;
     group.add(terrainMesh);
 
-    // 2. Crisp Asphalt Highway Ribbon overlay inside this chunk (offset +0.05m to avoid Z-fighting)
+    // 2. Crisp Asphalt Highway Ribbon overlay inside this chunk (offset +0.055m to avoid Z-fighting)
     const highwayGeo = this.buildHighwayRibbonForChunk(startX, startZ);
     if (highwayGeo) {
       disposables.push(highwayGeo);
       const roadMesh = new THREE.Mesh(highwayGeo, this.asphaltMat);
-      roadMesh.receiveShadow = true;
+      roadMesh.receiveShadow = this.shadowsEnabled;
       group.add(roadMesh);
     }
 
@@ -496,13 +561,15 @@ export class WorldChunkManager {
     }
 
     // Build InstancedMeshes with LOD + color tint variation
+    const castHigh = this.shadowsEnabled && lod === 'high';
+
     if (pines.length > 0) {
       if (lod === 'high') {
         const trunkIM = new THREE.InstancedMesh(this.props.pineTrunkGeo, this.props.trunkMat, pines.length);
         const leafIM = new THREE.InstancedMesh(this.props.pineCanopyGeo, this.props.pineLeafMat, pines.length);
-        trunkIM.castShadow = true;
-        leafIM.castShadow = true;
-        leafIM.receiveShadow = true;
+        trunkIM.castShadow = castHigh;
+        leafIM.castShadow = castHigh;
+        leafIM.receiveShadow = castHigh;
         pines.forEach((p, i) => {
           _dummy.position.set(p.x, p.y, p.z);
           _dummy.rotation.set(0, p.r, 0);
@@ -535,7 +602,7 @@ export class WorldChunkManager {
     if (oaks.length > 0) {
       const trunkIM = new THREE.InstancedMesh(this.props.oakTrunkGeo, this.props.trunkMat, oaks.length);
       const leafIM = new THREE.InstancedMesh(this.props.oakCanopyGeo, this.props.oakLeafMat, oaks.length);
-      if (lod === 'high') {
+      if (castHigh) {
         trunkIM.castShadow = true;
         leafIM.castShadow = true;
       }
@@ -557,7 +624,7 @@ export class WorldChunkManager {
     if (rocks.length > 0) {
       const geo = lod === 'high' ? this.props.rockHighGeo : this.props.rockLowGeo;
       const rockIM = new THREE.InstancedMesh(geo, this.props.rockMat, rocks.length);
-      if (lod === 'high') {
+      if (castHigh) {
         rockIM.castShadow = true;
         rockIM.receiveShadow = true;
       }
@@ -580,7 +647,7 @@ export class WorldChunkManager {
 
     if (cacti.length > 0) {
       const cacIM = new THREE.InstancedMesh(this.props.cactusGeo, this.props.cactusMat, cacti.length);
-      if (lod === 'high') cacIM.castShadow = true;
+      if (castHigh) cacIM.castShadow = true;
       cacti.forEach((c, i) => {
         _dummy.position.set(c.x, c.y, c.z);
         _dummy.rotation.set(0, c.r, 0);
@@ -594,7 +661,7 @@ export class WorldChunkManager {
 
     if (shrubs.length > 0) {
       const shrubIM = new THREE.InstancedMesh(this.props.shrubGeo, this.props.shrubMat, shrubs.length);
-      shrubIM.receiveShadow = true;
+      shrubIM.receiveShadow = castHigh;
       shrubs.forEach((s, i) => {
         _dummy.position.set(s.x, s.y, s.z);
         _dummy.rotation.set(0, s.r, 0);
@@ -641,6 +708,7 @@ export class WorldChunkManager {
     }
     this.chunks.clear();
     this.terrainMat.dispose();
+    this.lowTerrainMat.dispose();
     this.asphaltMat.dispose();
     this.dirtMat.dispose();
   }

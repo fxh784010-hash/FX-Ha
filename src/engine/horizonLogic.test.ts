@@ -243,4 +243,122 @@ test('worldData has unique IDs across all landmarks, hidden sites, buildings, NP
   checkUnique('missions', INITIAL_MISSIONS.map((x) => x.id));
 });
 
+import {
+  createAutoQualityGovernor,
+  getAutoQualityTargetFloor,
+  stepAutoQualityGovernor,
+} from './autoQuality';
+import {
+  WEAPON_SPECS,
+  createInitialWeaponState,
+  raycastShootableTargets,
+  startWeaponReload,
+  stepWeaponTimers,
+  switchActiveWeapon,
+  toWeaponSnapshot,
+  tryFireWeapon,
+} from './weaponLogic';
+import { createNpcStuckState, updateNpcStuckState } from './npcLogic';
+
+test('AutoQualityGovernor steps down quality only after 3 consecutive low-FPS windows post-warmup', () => {
+  assert.equal(getAutoQualityTargetFloor(30), 22);
+  assert.equal(getAutoQualityTargetFloor(60), 26);
+
+  const gov = createAutoQualityGovernor(true, 'high');
+  // Warmup (2.5s): no step-down even at low FPS (0.1s per frame = 10 FPS)
+  for (let i = 0; i < 25; i++) {
+    const r = stepAutoQualityGovernor(gov, 0.1, 60, false);
+    assert.equal(r.nextPreset, null);
+  }
+
+  // 2 low-FPS windows (15 FPS = ~0.066s * 15 frames = 1.0s each) -> still holds high
+  for (let w = 0; w < 2; w++) {
+    for (let f = 0; f < 16; f++) {
+      const r = stepAutoQualityGovernor(gov, 0.066, 60, false);
+      assert.equal(r.nextPreset, null);
+    }
+  }
+
+  // 3rd consecutive low-FPS window triggers smooth step down to 'medium'
+  let steppedTo: string | null = null;
+  for (let f = 0; f < 18; f++) {
+    const r = stepAutoQualityGovernor(gov, 0.066, 60, false);
+    if (r.nextPreset) steppedTo = r.nextPreset;
+  }
+  assert.equal(steppedTo, 'medium');
+  assert.equal(gov.currentPreset, 'medium');
+});
+
+test('weaponLogic handles firing, magazine depletion, reload, switching, and 3D ray-sphere hits', () => {
+  const ws = createInitialWeaponState(6);
+  assert.equal(ws.activeId, 'pistol');
+  assert.equal(tryFireWeapon(ws, true), 'blocked'); // cannot shoot while driving
+  assert.equal(tryFireWeapon(ws, false), 'fired');
+  assert.equal(ws.slots.pistol.ammoInMag, WEAPON_SPECS.pistol.magSize - 1);
+
+  // Switch to carbine and let 0.12s equip cooldown settle
+  assert.equal(switchActiveWeapon(ws, 'carbine'), 'carbine');
+  stepWeaponTimers(ws, 0.08);
+  stepWeaponTimers(ws, 0.08);
+  assert.equal(tryFireWeapon(ws, false), 'fired');
+  assert.equal(ws.slots.carbine.ammoInMag, WEAPON_SPECS.carbine.magSize - 1);
+
+  // Deplete remaining carbine magazine -> returns 'empty' on next trigger pull
+  ws.slots.carbine.ammoInMag = 0;
+  ws.cooldownTimer = 0;
+  assert.equal(tryFireWeapon(ws, false), 'empty');
+
+  // Reload restores full mag cleanly after reloadSec
+  assert.equal(startWeaponReload(ws, false), true);
+  assert.equal(toWeaponSnapshot(ws).isReloading, true);
+  let completed = false;
+  for (let i = 0; i < 20; i++) {
+    if (stepWeaponTimers(ws, 0.1)) {
+      completed = true;
+      break;
+    }
+  }
+  assert.equal(completed, true);
+  assert.equal(ws.slots.carbine.ammoInMag, WEAPON_SPECS.carbine.magSize);
+
+  // Raycast hits closest active target along ray and ignores inactive targets
+  const hit = raycastShootableTargets(
+    0,
+    1.5,
+    0,
+    1,
+    0,
+    0,
+    [
+      { id: 't-inactive', x: 10, y: 1.5, z: 0, radius: 1, active: false },
+      { id: 't-far', x: 40, y: 1.5, z: 0, radius: 1, active: true },
+      { id: 't-near', x: 20, y: 1.5, z: 0, radius: 0.9, active: true },
+    ],
+    80,
+  );
+  assert.ok(hit);
+  assert.equal(hit.targetId, 't-near');
+  assert.ok(Math.abs(hit.dist - 19.1) < 0.05);
+});
+
+test('NPC stuck recovery flips detour direction before skipping blocked waypoint', () => {
+  const stuck = createNpcStuckState();
+  // First 1.0s blocked -> activates tangent detour (no waypoint skip yet)
+  let res = { shouldSkipWaypoint: false };
+  for (let i = 0; i < 10; i++) {
+    res = updateNpcStuckState(stuck, 0.001, 2.0, 0.1);
+  }
+  assert.equal(res.shouldSkipWaypoint, false);
+  assert.ok(stuck.detourTimer > 0);
+  assert.equal(stuck.detourSign, -1);
+
+  // Wait another ~1.0s while still blocked inside detour window -> skips waypoint cleanly
+  for (let i = 0; i < 10; i++) {
+    res = updateNpcStuckState(stuck, 0.001, 2.0, 0.1);
+    if (res.shouldSkipWaypoint) break;
+  }
+  assert.equal(res.shouldSkipWaypoint, true);
+});
+
+
 

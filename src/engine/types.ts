@@ -25,11 +25,35 @@ export type NpcBehaviorState =
   | 'Sitting'
   | 'Reacting';
 
+export type WeaponId = 'pistol' | 'carbine';
+
+export interface WeaponSnapshot {
+  activeId: WeaponId;
+  nameAr: string;
+  nameEn: string;
+  ammoInMag: number;
+  magSize: number;
+  reserveAmmo: number;
+  isReloading: boolean;
+  reloadProgress: number; // 0..1
+  targetsHit: number;
+  totalTargets: number;
+}
+
+export interface WorldTargetDef {
+  id: string;
+  x: number;
+  z: number;
+  kind: 'bullseye' | 'crate';
+  labelAr: string;
+}
+
 export interface AudioSettings {
   masterVolume: number;
   environmentVolume: number;
   vehicleVolume: number;
   characterVolume: number;
+  weaponsVolume?: number;
   muted: boolean;
 }
 
@@ -277,6 +301,7 @@ export interface PlayerStateSnapshot {
   questMarkers: QuestTargetMarker[];
   vehicles: VehicleSnapshot[];
   remotePlayers: RemotePlayerMarker[];
+  weapon: WeaponSnapshot;
   toastMessage: string | null;
 }
 

@@ -1,7 +1,13 @@
 import * as THREE from 'three';
 import { WORLD_NPCS } from '../game/worldData';
 import { groundHeightAt } from './terrainMath';
-import { computeNpcSteeredStep, resolveNpcBehaviorState } from './npcLogic';
+import {
+  computeNpcSteeredStep,
+  createNpcStuckState,
+  resolveNpcBehaviorState,
+  updateNpcStuckState,
+  type NpcStuckState,
+} from './npcLogic';
 import type {
   ColliderBox,
   ColliderCircle,
@@ -33,6 +39,23 @@ interface NpcRuntime {
   chatTargetId: string | null;
   reactTimer: number;
   reactYaw: number;
+  stuck: NpcStuckState;
+  midAccum: number;
+  collider: ColliderCircle;
+}
+
+interface SharedNpcAssets {
+  shGeo: THREE.BufferGeometry;
+  torsoGeo: THREE.BufferGeometry;
+  headGeo: THREE.BufferGeometry;
+  hatGeo: THREE.BufferGeometry;
+  armGeo: THREE.BufferGeometry;
+  legGeo: THREE.BufferGeometry;
+  toolGeo: THREE.BufferGeometry;
+  pantsMat: THREE.MeshStandardMaterial;
+  skinMat: THREE.MeshStandardMaterial;
+  shMat: THREE.MeshBasicMaterial;
+  toolMat: THREE.MeshStandardMaterial;
 }
 
 export class NpcManager {
@@ -42,14 +65,51 @@ export class NpcManager {
   private disposables: Array<{ dispose: () => void }> = [];
   private talkingNpcId: string | null = null;
   private npcById = new Map<string, NpcRuntime>();
+  private shared: SharedNpcAssets;
+  private colliders: ColliderCircle[] = [];
+  private animTime = 0;
 
   constructor(
     contactShadowTex: THREE.CanvasTexture,
     onOpenDialogue: (session: DialogueSession) => void,
   ) {
+    const trackGeo = <T extends THREE.BufferGeometry>(g: T): T => {
+      this.disposables.push(g);
+      return g;
+    };
+    const trackMat = <T extends THREE.Material>(m: T): T => {
+      this.disposables.push(m);
+      return m;
+    };
+
+    const shGeo = trackGeo(new THREE.CircleGeometry(0.55, 14));
+    shGeo.rotateX(-Math.PI / 2);
+
+    this.shared = {
+      shGeo,
+      torsoGeo: trackGeo(new THREE.BoxGeometry(0.46, 0.58, 0.28)),
+      headGeo: trackGeo(new THREE.SphereGeometry(0.18, 12, 10)),
+      hatGeo: trackGeo(new THREE.CylinderGeometry(0.22, 0.24, 0.1, 10)),
+      armGeo: trackGeo(new THREE.CapsuleGeometry(0.065, 0.34, 4, 6)),
+      legGeo: trackGeo(new THREE.CapsuleGeometry(0.08, 0.42, 4, 6)),
+      toolGeo: trackGeo(new THREE.BoxGeometry(0.06, 0.06, 0.42)),
+      pantsMat: trackMat(new THREE.MeshStandardMaterial({ color: 0x1f2937, roughness: 0.85 })),
+      skinMat: trackMat(new THREE.MeshStandardMaterial({ color: 0xdfb190, roughness: 0.6 })),
+      shMat: trackMat(
+        new THREE.MeshBasicMaterial({
+          map: contactShadowTex,
+          transparent: true,
+          opacity: 0.55,
+          depthWrite: false,
+        }),
+      ),
+      toolMat: trackMat(new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.7, roughness: 0.3 })),
+    };
+
     for (const def of WORLD_NPCS) {
-      const runtime = this.createNpc(def, contactShadowTex);
+      const runtime = this.createNpc(def);
       this.npcs.push(runtime);
+      this.colliders.push(runtime.collider);
       this.npcById.set(def.id, runtime);
       this.group.add(runtime.root);
 
@@ -88,7 +148,8 @@ export class NpcManager {
   }
 
   public notifyEventNear(eventX: number, eventZ: number, radius = 16, duration = 1.6): void {
-    for (const n of this.npcs) {
+    for (let i = 0; i < this.npcs.length; i++) {
+      const n = this.npcs[i];
       if (n.def.policy === 'bench_sit') continue;
       const d = Math.hypot(eventX - n.x, eventZ - n.z);
       if (d <= radius) {
@@ -98,7 +159,7 @@ export class NpcManager {
     }
   }
 
-  private createNpc(def: WorldNpcDef, contactShadowTex: THREE.CanvasTexture): NpcRuntime {
+  private createNpc(def: WorldNpcDef): NpcRuntime {
     const [sx, sz] = def.waypoints[0];
     const sy = groundHeightAt(sx, sz);
 
@@ -108,52 +169,38 @@ export class NpcManager {
     const bodyGroup = new THREE.Group();
     root.add(bodyGroup);
 
-    const trackGeo = <T extends THREE.BufferGeometry>(g: T): T => {
-      this.disposables.push(g);
-      return g;
-    };
-    const trackMat = <T extends THREE.Material>(m: T): T => {
-      this.disposables.push(m);
-      return m;
-    };
+    const coatMat = new THREE.MeshStandardMaterial({ color: def.coatColor, roughness: 0.72 });
+    const hatMat = new THREE.MeshStandardMaterial({ color: def.hatColor, roughness: 0.78 });
+    this.disposables.push(coatMat, hatMat);
 
-    const coatMat = trackMat(new THREE.MeshStandardMaterial({ color: def.coatColor, roughness: 0.72 }));
-    const hatMat = trackMat(new THREE.MeshStandardMaterial({ color: def.hatColor, roughness: 0.78 }));
-    const pantsMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x1f2937, roughness: 0.85 }));
-    const skinMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xdfb190, roughness: 0.6 }));
-
-    const shGeo = trackGeo(new THREE.CircleGeometry(0.55, 14));
-    shGeo.rotateX(-Math.PI / 2);
-    const shMat = trackMat(
-      new THREE.MeshBasicMaterial({
-        map: contactShadowTex,
-        transparent: true,
-        opacity: 0.55,
-        depthWrite: false,
-      }),
-    );
-    const sh = new THREE.Mesh(shGeo, shMat);
+    const sh = new THREE.Mesh(this.shared.shGeo, this.shared.shMat);
     sh.position.y = 0.03;
     root.add(sh);
 
-    const torso = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.46, 0.58, 0.28)), coatMat);
+    const torso = new THREE.Mesh(this.shared.torsoGeo, coatMat);
     torso.position.y = 1.04;
     torso.castShadow = true;
     bodyGroup.add(torso);
 
-    const head = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.18, 12, 10)), skinMat);
+    const head = new THREE.Mesh(this.shared.headGeo, this.shared.skinMat);
     head.position.y = 1.5;
     head.castShadow = true;
     bodyGroup.add(head);
 
-    const hat = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.22, 0.24, 0.1, 10)), hatMat);
+    const hat = new THREE.Mesh(this.shared.hatGeo, hatMat);
     hat.position.y = 1.65;
     bodyGroup.add(hat);
 
-    const makeLimb = (x: number, y: number, r: number, len: number, mat: THREE.Material) => {
+    const makeLimb = (
+      x: number,
+      y: number,
+      len: number,
+      geo: THREE.BufferGeometry,
+      mat: THREE.Material,
+    ) => {
       const p = new THREE.Group();
       p.position.set(x, y, 0);
-      const m = new THREE.Mesh(trackGeo(new THREE.CapsuleGeometry(r, len, 4, 6)), mat);
+      const m = new THREE.Mesh(geo, mat);
       m.position.y = -len * 0.55;
       m.castShadow = true;
       p.add(m);
@@ -161,15 +208,13 @@ export class NpcManager {
       return p;
     };
 
-    const leftArm = makeLimb(-0.3, 1.28, 0.065, 0.34, coatMat);
-    const rightArm = makeLimb(0.3, 1.28, 0.065, 0.34, coatMat);
-    const leftLeg = makeLimb(-0.13, 0.74, 0.08, 0.42, pantsMat);
-    const rightLeg = makeLimb(0.13, 0.74, 0.08, 0.42, pantsMat);
+    const leftArm = makeLimb(-0.3, 1.28, 0.34, this.shared.armGeo, coatMat);
+    const rightArm = makeLimb(0.3, 1.28, 0.34, this.shared.armGeo, coatMat);
+    const leftLeg = makeLimb(-0.13, 0.74, 0.42, this.shared.legGeo, this.shared.pantsMat);
+    const rightLeg = makeLimb(0.13, 0.74, 0.42, this.shared.legGeo, this.shared.pantsMat);
 
-    // Optional tool prop in right hand for mechanics/farmers
     if (def.policy === 'garage_work' || def.policy === 'farm_work') {
-      const toolMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.7, roughness: 0.3 }));
-      const tool = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.06, 0.06, 0.42)), toolMat);
+      const tool = new THREE.Mesh(this.shared.toolGeo, this.shared.toolMat);
       tool.position.set(0, -0.34, 0.16);
       rightArm.add(tool);
     }
@@ -211,6 +256,17 @@ export class NpcManager {
       chatTargetId: null,
       reactTimer: 0,
       reactYaw: startYaw,
+      stuck: createNpcStuckState(),
+      midAccum: 0,
+      collider: {
+        id: `${def.id}-col`,
+        x: sx,
+        z: sz,
+        radius: 0.42,
+        minY: sy - 0.5,
+        maxY: sy + 1.8,
+        kind: 'npc',
+      },
     };
   }
 
@@ -222,8 +278,9 @@ export class NpcManager {
     boxColliders: ColliderBox[] = [],
   ): void {
     const clampedDt = Math.min(dt, 0.05);
+    this.animTime += clampedDt;
 
-    // Trigger occasional organic NPC-to-NPC chats when two roaming villagers pass nearby
+    // Trigger occasional organic NPC-to-NPC chats when nearby roaming villagers pass
     for (let i = 0; i < this.npcs.length; i++) {
       const a = this.npcs[i];
       if (a.chatCooldown > 0) a.chatCooldown -= clampedDt;
@@ -236,6 +293,8 @@ export class NpcManager {
       ) {
         continue;
       }
+      if (Math.hypot(playerX - a.x, playerZ - a.z) > 60) continue;
+
       for (let j = i + 1; j < this.npcs.length; j++) {
         const b = this.npcs[j];
         if (
@@ -264,15 +323,25 @@ export class NpcManager {
       const n = this.npcs[i];
       const distToPlayer = Math.hypot(playerX - n.x, playerZ - n.z);
 
-      // Distance LOD & culling: hide beyond 150m, freeze animation beyond 68m
-      n.root.visible = distToPlayer < 150;
-      if (distToPlayer > 68) {
+      // Distance LOD & culling: hide beyond 115m, freeze AI beyond 70m, throttle 32m..70m (~12Hz)
+      n.root.visible = distToPlayer < 115;
+      if (distToPlayer > 70) {
         continue;
       }
 
-      if (n.reactTimer > 0) n.reactTimer = Math.max(0, n.reactTimer - clampedDt);
+      let stepDt = clampedDt;
+      if (distToPlayer > 32) {
+        n.midAccum += clampedDt;
+        if (n.midAccum < 0.08) continue;
+        stepDt = Math.min(0.12, n.midAccum);
+        n.midAccum = 0;
+      } else {
+        n.midAccum = 0;
+      }
+
+      if (n.reactTimer > 0) n.reactTimer = Math.max(0, n.reactTimer - stepDt);
       if (n.chatTimer > 0) {
-        n.chatTimer = Math.max(0, n.chatTimer - clampedDt);
+        n.chatTimer = Math.max(0, n.chatTimer - stepDt);
         if (n.chatTimer === 0) n.chatTargetId = null;
       }
 
@@ -292,23 +361,23 @@ export class NpcManager {
         let diff = targetYaw - n.yaw;
         while (diff > Math.PI) diff -= Math.PI * 2;
         while (diff < -Math.PI) diff += Math.PI * 2;
-        n.yaw += diff * (1 - Math.exp(-speedRate * clampedDt));
+        n.yaw += diff * (1 - Math.exp(-speedRate * stepDt));
       };
 
       if (state === 'Sitting') {
-        n.bodyGroup.position.y = THREE.MathUtils.damp(n.bodyGroup.position.y, -0.28, 12, clampedDt);
-        n.leftLeg.rotation.x = THREE.MathUtils.damp(n.leftLeg.rotation.x, -Math.PI / 2, 12, clampedDt);
-        n.rightLeg.rotation.x = THREE.MathUtils.damp(n.rightLeg.rotation.x, -Math.PI / 2, 12, clampedDt);
-        n.leftArm.rotation.x = THREE.MathUtils.damp(n.leftArm.rotation.x, -0.22, 8, clampedDt);
+        n.bodyGroup.position.y = THREE.MathUtils.damp(n.bodyGroup.position.y, -0.28, 12, stepDt);
+        n.leftLeg.rotation.x = THREE.MathUtils.damp(n.leftLeg.rotation.x, -Math.PI / 2, 12, stepDt);
+        n.rightLeg.rotation.x = THREE.MathUtils.damp(n.rightLeg.rotation.x, -Math.PI / 2, 12, stepDt);
+        n.leftArm.rotation.x = THREE.MathUtils.damp(n.leftArm.rotation.x, -0.22, 8, stepDt);
         n.rightArm.rotation.x = THREE.MathUtils.damp(
           n.rightArm.rotation.x,
-          -0.25 + Math.sin(performance.now() * 0.002) * 0.08,
+          -0.25 + Math.sin(this.animTime * 2) * 0.08,
           8,
-          clampedDt,
+          stepDt,
         );
         rotateToward(n.def.seatYaw ?? 0, 6);
       } else {
-        n.bodyGroup.position.y = THREE.MathUtils.damp(n.bodyGroup.position.y, 0, 12, clampedDt);
+        n.bodyGroup.position.y = THREE.MathUtils.damp(n.bodyGroup.position.y, 0, 12, stepDt);
 
         if (state === 'Talking') {
           let lookYaw = Math.atan2(playerX - n.x, playerZ - n.z);
@@ -319,38 +388,40 @@ export class NpcManager {
             }
           }
           rotateToward(lookYaw, 8);
-          n.leftLeg.rotation.x = THREE.MathUtils.damp(n.leftLeg.rotation.x, 0, 10, clampedDt);
-          n.rightLeg.rotation.x = THREE.MathUtils.damp(n.rightLeg.rotation.x, 0, 10, clampedDt);
-          const gesture = Math.sin(performance.now() * 0.005 + i) * 0.25 - 0.18;
-          n.leftArm.rotation.x = THREE.MathUtils.damp(n.leftArm.rotation.x, gesture * 0.5, 10, clampedDt);
-          n.rightArm.rotation.x = THREE.MathUtils.damp(n.rightArm.rotation.x, gesture, 10, clampedDt);
+          n.leftLeg.rotation.x = THREE.MathUtils.damp(n.leftLeg.rotation.x, 0, 10, stepDt);
+          n.rightLeg.rotation.x = THREE.MathUtils.damp(n.rightLeg.rotation.x, 0, 10, stepDt);
+          const gesture = Math.sin(this.animTime * 5 + i) * 0.25 - 0.18;
+          n.leftArm.rotation.x = THREE.MathUtils.damp(n.leftArm.rotation.x, gesture * 0.5, 10, stepDt);
+          n.rightArm.rotation.x = THREE.MathUtils.damp(n.rightArm.rotation.x, gesture, 10, stepDt);
         } else if (state === 'Reacting') {
           rotateToward(n.reactYaw, 10);
-          n.leftLeg.rotation.x = THREE.MathUtils.damp(n.leftLeg.rotation.x, 0, 10, clampedDt);
-          n.rightLeg.rotation.x = THREE.MathUtils.damp(n.rightLeg.rotation.x, 0, 10, clampedDt);
-          n.leftArm.rotation.x = THREE.MathUtils.damp(n.leftArm.rotation.x, -0.35, 10, clampedDt);
-          n.rightArm.rotation.x = THREE.MathUtils.damp(n.rightArm.rotation.x, -0.35, 10, clampedDt);
+          n.leftLeg.rotation.x = THREE.MathUtils.damp(n.leftLeg.rotation.x, 0, 10, stepDt);
+          n.rightLeg.rotation.x = THREE.MathUtils.damp(n.rightLeg.rotation.x, 0, 10, stepDt);
+          n.leftArm.rotation.x = THREE.MathUtils.damp(n.leftArm.rotation.x, -0.35, 10, stepDt);
+          n.rightArm.rotation.x = THREE.MathUtils.damp(n.rightArm.rotation.x, -0.35, 10, stepDt);
         } else if (state === 'Working') {
-          if (n.pauseTimer > 0) n.pauseTimer = Math.max(0, n.pauseTimer - clampedDt);
+          if (n.pauseTimer > 0) n.pauseTimer = Math.max(0, n.pauseTimer - stepDt);
           if (n.def.seatYaw !== undefined) rotateToward(n.def.seatYaw, 6);
-          n.workPhase += clampedDt * 5.2;
-          n.leftLeg.rotation.x = THREE.MathUtils.damp(n.leftLeg.rotation.x, 0, 10, clampedDt);
-          n.rightLeg.rotation.x = THREE.MathUtils.damp(n.rightLeg.rotation.x, 0, 10, clampedDt);
-          n.leftArm.rotation.x = THREE.MathUtils.damp(n.leftArm.rotation.x, -0.35, 8, clampedDt);
+          n.workPhase += stepDt * 5.2;
+          n.leftLeg.rotation.x = THREE.MathUtils.damp(n.leftLeg.rotation.x, 0, 10, stepDt);
+          n.rightLeg.rotation.x = THREE.MathUtils.damp(n.rightLeg.rotation.x, 0, 10, stepDt);
+          n.leftArm.rotation.x = THREE.MathUtils.damp(n.leftArm.rotation.x, -0.35, 8, stepDt);
           n.rightArm.rotation.x = -0.65 + Math.sin(n.workPhase) * 0.45;
         } else if (state === 'Idle') {
-          if (n.pauseTimer > 0) n.pauseTimer = Math.max(0, n.pauseTimer - clampedDt);
-          n.leftLeg.rotation.x = THREE.MathUtils.damp(n.leftLeg.rotation.x, 0, 10, clampedDt);
-          n.rightLeg.rotation.x = THREE.MathUtils.damp(n.rightLeg.rotation.x, 0, 10, clampedDt);
-          n.leftArm.rotation.x = THREE.MathUtils.damp(n.leftArm.rotation.x, 0, 10, clampedDt);
-          n.rightArm.rotation.x = THREE.MathUtils.damp(n.rightArm.rotation.x, 0, 10, clampedDt);
+          if (n.pauseTimer > 0) n.pauseTimer = Math.max(0, n.pauseTimer - stepDt);
+          n.leftLeg.rotation.x = THREE.MathUtils.damp(n.leftLeg.rotation.x, 0, 10, stepDt);
+          n.rightLeg.rotation.x = THREE.MathUtils.damp(n.rightLeg.rotation.x, 0, 10, stepDt);
+          n.leftArm.rotation.x = THREE.MathUtils.damp(n.leftArm.rotation.x, 0, 10, stepDt);
+          n.rightArm.rotation.x = THREE.MathUtils.damp(n.rightArm.rotation.x, 0, 10, stepDt);
         } else {
-          // Walking with smooth obstacle avoidance around buildings & parked vehicles
+          // Walking with smooth obstacle avoidance + stuck-detour recovery (prevents spinning in place)
           const [tx, tz] = n.def.waypoints[n.wpIndex];
           const dist = Math.hypot(tx - n.x, tz - n.z);
 
-          if (dist < 0.55) {
+          if (dist < 0.6) {
             n.wpIndex = (n.wpIndex + 1) % n.def.waypoints.length;
+            n.stuck.stuckTimer = 0;
+            n.stuck.detourTimer = 0;
             n.pauseTimer =
               n.def.policy === 'stall_pace'
                 ? 3.0
@@ -362,36 +433,56 @@ export class NpcManager {
                       ? 1.4
                       : 2.4;
           } else {
+            const detour = n.stuck.detourTimer > 0 ? n.stuck.detourSign : 0;
             const moved = computeNpcSteeredStep(
               n.x,
               n.z,
               tx,
               tz,
               n.def.speed,
-              clampedDt,
+              stepDt,
               circleColliders,
               boxColliders,
               n.def.id,
+              detour,
             );
-            const stepLen = Math.hypot(moved.nx - n.x, moved.nz - n.z);
+            const dxActual = moved.nx - n.x;
+            const dzActual = moved.nz - n.z;
+            const stepLen = Math.hypot(dxActual, dzActual);
             n.x = moved.nx;
             n.z = moved.nz;
             n.y = groundHeightAt(n.x, n.z);
 
-            rotateToward(Math.atan2(moved.moveX, moved.moveZ), 8);
+            const stuckRes = updateNpcStuckState(n.stuck, stepLen, n.def.speed, stepDt);
+            if (stuckRes.shouldSkipWaypoint) {
+              n.wpIndex = (n.wpIndex + 1) % n.def.waypoints.length;
+            }
 
-            n.walkPhase += stepLen * 2.8;
-            const swing = Math.sin(n.walkPhase) * 0.5;
-            n.leftLeg.rotation.x = swing;
-            n.rightLeg.rotation.x = -swing;
-            n.leftArm.rotation.x = -swing * 0.7;
-            n.rightArm.rotation.x = swing * 0.7;
+            if (stepLen > 0.004) {
+              rotateToward(Math.atan2(dxActual, dzActual), 7);
+              n.walkPhase += stepLen * 2.8;
+              const swing = Math.sin(n.walkPhase) * 0.5;
+              n.leftLeg.rotation.x = swing;
+              n.rightLeg.rotation.x = -swing;
+              n.leftArm.rotation.x = -swing * 0.7;
+              n.rightArm.rotation.x = swing * 0.7;
+            } else {
+              n.leftLeg.rotation.x = THREE.MathUtils.damp(n.leftLeg.rotation.x, 0, 10, stepDt);
+              n.rightLeg.rotation.x = THREE.MathUtils.damp(n.rightLeg.rotation.x, 0, 10, stepDt);
+              n.leftArm.rotation.x = THREE.MathUtils.damp(n.leftArm.rotation.x, 0, 10, stepDt);
+              n.rightArm.rotation.x = THREE.MathUtils.damp(n.rightArm.rotation.x, 0, 10, stepDt);
+            }
           }
         }
       }
 
       n.root.position.set(n.x, n.y, n.z);
       n.root.rotation.y = n.yaw;
+
+      n.collider.x = n.x;
+      n.collider.z = n.z;
+      n.collider.minY = n.y - 0.5;
+      n.collider.maxY = n.y + 1.8;
 
       const inter = this.interactables[i];
       inter.x = n.x;
@@ -401,15 +492,7 @@ export class NpcManager {
   }
 
   public getColliders(): ColliderCircle[] {
-    return this.npcs.map((n) => ({
-      id: `${n.def.id}-col`,
-      x: n.x,
-      z: n.z,
-      radius: 0.42,
-      minY: n.y - 0.5,
-      maxY: n.y + 1.8,
-      kind: 'npc',
-    }));
+    return this.colliders;
   }
 
   public dispose(): void {

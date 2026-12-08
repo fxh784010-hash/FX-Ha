@@ -25,6 +25,13 @@ const _zenithColor = new THREE.Color();
 const _horizonColor = new THREE.Color();
 const _groundHemi = new THREE.Color();
 const _dummy = new THREE.Object3D();
+const _cDayZenith = new THREE.Color(0x2764b3);
+const _cDayHorizon = new THREE.Color(0xa6cae6);
+const _cGoldenHorizon = new THREE.Color(0xf09359);
+const _cNoonSun = new THREE.Color(0xfff5e4);
+const _cSkyHemi = new THREE.Color(0x9ac8ff);
+const _cDayGround = new THREE.Color(0x4b563e);
+const _cWhite = new THREE.Color(0xffffff);
 
 export function createSkyAndLighting(
   scene: THREE.Scene,
@@ -158,6 +165,8 @@ export function createSkyAndLighting(
   }
   scene.add(clouds);
 
+  let cloudFrameSkip = 0;
+
   const applyQuality = (settings: GraphicsSettings) => {
     sunLight.castShadow = settings.shadowsEnabled;
     if (settings.shadowsEnabled && settings.shadowMapSize > 0) {
@@ -168,7 +177,10 @@ export function createSkyAndLighting(
       }
     }
     fog.density = settings.fogDensity;
+    clouds.count = settings.preset === 'low' ? 20 : cloudCount;
+    clouds.instanceMatrix.needsUpdate = true;
   };
+  applyQuality(initialSettings);
 
   const update = (
     timeOfDay: number,
@@ -187,12 +199,12 @@ export function createSkyAndLighting(
     const golden = THREE.MathUtils.clamp(1 - Math.abs(sunY) * 3.4, 0, 1) * (sunY > -0.25 ? 1 : 0);
     const night = 1 - daylight;
 
-    // Sky palette interpolation
-    _zenithColor.setHex(0x0b162a).lerp(new THREE.Color(0x2764b3), daylight);
+    // Sky palette interpolation (zero heap allocations)
+    _zenithColor.setHex(0x0b162a).lerp(_cDayZenith, daylight);
     _horizonColor
       .setHex(0x16243d)
-      .lerp(new THREE.Color(0xa6cae6), daylight)
-      .lerp(new THREE.Color(0xf09359), golden * 0.72);
+      .lerp(_cDayHorizon, daylight)
+      .lerp(_cGoldenHorizon, golden * 0.72);
 
     skyMat.uniforms.uZenith.value.copy(_zenithColor);
     skyMat.uniforms.uHorizon.value.copy(_horizonColor);
@@ -212,7 +224,7 @@ export function createSkyAndLighting(
       );
       _sunColor
         .setHex(0xffa463)
-        .lerp(new THREE.Color(0xfff5e4), THREE.MathUtils.clamp(sunY * 2.2, 0, 1));
+        .lerp(_cNoonSun, THREE.MathUtils.clamp(sunY * 2.2, 0, 1));
       sunLight.color.copy(_sunColor);
       sunLight.intensity = 0.5 + daylight * 2.1;
     } else {
@@ -225,30 +237,36 @@ export function createSkyAndLighting(
     sunLight.target.updateMatrixWorld();
 
     // Hemisphere ambient fill
-    hemiLight.color.copy(_zenithColor).lerp(new THREE.Color(0x9ac8ff), 0.45);
-    _groundHemi.setHex(0x17202e).lerp(new THREE.Color(0x4b563e), daylight);
+    hemiLight.color.copy(_zenithColor).lerp(_cSkyHemi, 0.45);
+    _groundHemi.setHex(0x17202e).lerp(_cDayGround, daylight);
     hemiLight.groundColor.copy(_groundHemi);
     hemiLight.intensity = 0.38 + daylight * 0.52;
 
-    scene.environmentIntensity = 0.25 + daylight * 0.35;
+    scene.environmentIntensity = settings.waterReflections
+      ? 0.25 + daylight * 0.35
+      : 0.14 + daylight * 0.2;
 
     // Keep sky dome & stars centered on player
     skyMesh.position.set(playerX, 0, playerZ);
     stars.position.set(playerX, 0, playerZ);
     starMat.opacity = Math.max(0, night - 0.25) * 1.15;
 
-    // Drift clouds gently around player's sky
-    cloudMat.color.copy(_horizonColor).lerp(new THREE.Color(0xffffff), 0.72 * daylight + 0.15);
-    for (let i = 0; i < cloudCount; i++) {
-      const c = cloudSeeds[i];
-      const wx = playerX + (((c.x + elapsed * c.speed - playerX + 310) % 620 + 620) % 620 - 310);
-      const wz = playerZ + (((c.z - playerZ + 310) % 620 + 620) % 620 - 310);
-      _dummy.position.set(wx, c.y, wz);
-      _dummy.scale.set(c.sx, c.sy, c.sz);
-      _dummy.updateMatrix();
-      clouds.setMatrixAt(i, _dummy.matrix);
+    // Drift clouds gently around player's sky (throttled on Low)
+    cloudMat.color.copy(_horizonColor).lerp(_cWhite, 0.72 * daylight + 0.15);
+    cloudFrameSkip++;
+    const activeClouds = clouds.count;
+    if (settings.preset !== 'low' || cloudFrameSkip % 3 === 0) {
+      for (let i = 0; i < activeClouds; i++) {
+        const c = cloudSeeds[i];
+        const wx = playerX + (((c.x + elapsed * c.speed - playerX + 310) % 620 + 620) % 620 - 310);
+        const wz = playerZ + (((c.z - playerZ + 310) % 620 + 620) % 620 - 310);
+        _dummy.position.set(wx, c.y, wz);
+        _dummy.scale.set(c.sx, c.sy, c.sz);
+        _dummy.updateMatrix();
+        clouds.setMatrixAt(i, _dummy.matrix);
+      }
+      clouds.instanceMatrix.needsUpdate = true;
     }
-    clouds.instanceMatrix.needsUpdate = true;
   };
 
   return {

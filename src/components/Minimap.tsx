@@ -23,6 +23,11 @@ export function Minimap({
   remotePlayers = [],
 }: MinimapProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const terrainCacheRef = useRef<{
+    canvas: HTMLCanvasElement;
+    x: number;
+    z: number;
+  } | null>(null);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -34,46 +39,72 @@ export function Minimap({
     const half = size / 2;
     const scale = 1.6; // World meters per pixel -> ~180m diameter
 
+    // Cache an oversized north-up terrain bitmap (160x160) so yaw rotation & <3.5m travel skip all terrain noise queries
+    const cacheSize = 160;
+    const cacheHalf = cacheSize / 2;
+    let cache = terrainCacheRef.current;
+    if (!cache || Math.hypot(playerX - cache.x, playerZ - cache.z) >= 3.5) {
+      if (!cache) {
+        const off = document.createElement('canvas');
+        off.width = cacheSize;
+        off.height = cacheSize;
+        cache = { canvas: off, x: playerX, z: playerZ };
+        terrainCacheRef.current = cache;
+      } else {
+        cache.x = playerX;
+        cache.z = playerZ;
+      }
+      const octx = cache.canvas.getContext('2d');
+      if (octx) {
+        octx.fillStyle = '#0c131d';
+        octx.fillRect(0, 0, cacheSize, cacheSize);
+        const step = 4;
+        for (let py = 0; py < cacheSize; py += step) {
+          const wz = cache.z + (py - cacheHalf) * scale;
+          for (let px = 0; px < cacheSize; px += step) {
+            const wx = cache.x + (px - cacheHalf) * scale;
+            const h = groundHeightAt(wx, wz);
+            const road = roadInfoAt(wx, wz);
+
+            if (h < WATER_LEVEL) {
+              octx.fillStyle = '#134e6f';
+            } else if (road.kind === 'asphalt') {
+              octx.fillStyle = '#475569';
+            } else if (road.kind === 'dirt') {
+              octx.fillStyle = '#785a3c';
+            } else if (h > 32) {
+              octx.fillStyle = '#cbd5e1';
+            } else if (h > 18) {
+              octx.fillStyle = '#4b5563';
+            } else {
+              octx.fillStyle = '#1e3a29';
+            }
+            octx.fillRect(px, py, step, step);
+          }
+        }
+      }
+    }
+
     ctx.clearRect(0, 0, size, size);
     ctx.save();
     ctx.beginPath();
     ctx.arc(half, half, half - 2, 0, Math.PI * 2);
     ctx.clip();
 
-    // Dark obsidian radar base
     ctx.fillStyle = '#0c131d';
     ctx.fillRect(0, 0, size, size);
 
-    // Sample terrain grid rotated opposite camera yaw so UP = forward view
-    const step = 4;
     const cosY = Math.cos(cameraYaw);
     const sinY = Math.sin(cameraYaw);
 
-    for (let py = 0; py < size; py += step) {
-      for (let px = 0; px < size; px += step) {
-        const dx = (px - half) * scale;
-        const dz = (py - half) * scale;
-        const wx = playerX + dx * cosY + dz * sinY;
-        const wz = playerZ - dx * sinY + dz * cosY;
-
-        const h = groundHeightAt(wx, wz);
-        const road = roadInfoAt(wx, wz);
-
-        if (h < WATER_LEVEL) {
-          ctx.fillStyle = '#134e6f';
-        } else if (road.kind === 'asphalt') {
-          ctx.fillStyle = '#475569';
-        } else if (road.kind === 'dirt') {
-          ctx.fillStyle = '#785a3c';
-        } else if (h > 32) {
-          ctx.fillStyle = '#cbd5e1';
-        } else if (h > 18) {
-          ctx.fillStyle = '#4b5563';
-        } else {
-          ctx.fillStyle = '#1e3a29';
-        }
-        ctx.fillRect(px, py, step, step);
-      }
+    if (cache) {
+      ctx.save();
+      ctx.translate(half, half);
+      ctx.rotate(cameraYaw);
+      const offPxX = (cache.x - playerX) / scale;
+      const offPxY = (cache.z - playerZ) / scale;
+      ctx.drawImage(cache.canvas, offPxX - cacheHalf, offPxY - cacheHalf);
+      ctx.restore();
     }
 
     // Subtle concentric range rings

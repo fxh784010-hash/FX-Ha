@@ -1,5 +1,19 @@
 import { useState } from 'react';
-import { Check, Copy, Home, LogOut, Play, RotateCcw, Trash2, Users, Volume2, VolumeX, Wifi, WifiOff } from 'lucide-react';
+import {
+  Check,
+  Compass,
+  Copy,
+  Home,
+  LogOut,
+  Play,
+  RotateCcw,
+  Trash2,
+  Users,
+  Volume2,
+  VolumeX,
+  Wifi,
+  WifiOff,
+} from 'lucide-react';
 import { isFpsCapSupported } from '../engine/graphicsConfig';
 import type {
   AudioSettings,
@@ -22,6 +36,7 @@ interface PauseSettingsModalProps {
   timeOfDay: number;
   onResume: () => void;
   onRestart: () => void;
+  onSafeRespawn?: () => void;
   onResetSave: () => void;
   onReturnTitle: () => void;
   onLeaveMultiplayer?: () => void;
@@ -51,7 +66,7 @@ const FPS_CAP_OPTIONS: Array<{ value: FpsCapOption; label: string }> = [
 ];
 
 const AUDIO_CHANNELS: Array<{
-  key: 'masterVolume' | 'environmentVolume' | 'vehicleVolume' | 'characterVolume';
+  key: 'masterVolume' | 'environmentVolume' | 'vehicleVolume' | 'characterVolume' | 'weaponsVolume';
   labelAr: string;
   labelEn: string;
 }> = [
@@ -59,6 +74,7 @@ const AUDIO_CHANNELS: Array<{
   { key: 'environmentVolume', labelAr: 'أصوات البيئة', labelEn: 'Environment' },
   { key: 'vehicleVolume', labelAr: 'أصوات السيارات', labelEn: 'Vehicles' },
   { key: 'characterVolume', labelAr: 'أصوات الشخصية', labelEn: 'Character' },
+  { key: 'weaponsVolume', labelAr: 'أصوات الأسلحة', labelEn: 'Weapons' },
 ];
 
 export function PauseSettingsModal({
@@ -74,6 +90,7 @@ export function PauseSettingsModal({
   timeOfDay,
   onResume,
   onRestart,
+  onSafeRespawn,
   onResetSave,
   onReturnTitle,
   onLeaveMultiplayer,
@@ -255,7 +272,7 @@ export function PauseSettingsModal({
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2.5">
             {AUDIO_CHANNELS.map((ch) => {
-              const val = Math.round(audioSettings[ch.key] * 100);
+              const val = Math.round((audioSettings[ch.key] ?? 0.8) * 100);
               return (
                 <div key={ch.key}>
                   <div className="flex items-center justify-between text-[11px] mb-1">
@@ -342,6 +359,17 @@ export function PauseSettingsModal({
 
         {/* Bottom Actions */}
         <div className="mt-5 pt-3.5 border-t border-white/10 flex flex-wrap items-center justify-between gap-2">
+          {!isTitleMode && onSafeRespawn && (
+            <button
+              type="button"
+              onClick={onSafeRespawn}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/35 text-xs sm:text-sm font-medium text-sky-200 cursor-pointer"
+            >
+              <Compass className="w-4 h-4" />
+              <span>نقطة آمنة</span>
+            </button>
+          )}
+
           {!isTitleMode && (
             <button
               type="button"

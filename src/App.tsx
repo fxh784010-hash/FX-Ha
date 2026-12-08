@@ -65,6 +65,18 @@ const INITIAL_SNAPSHOT: PlayerStateSnapshot = {
   questMarkers: getGarageQuestMarkers(DEFAULT_GARAGE_QUEST),
   vehicles: [],
   remotePlayers: [],
+  weapon: {
+    activeId: 'pistol',
+    nameAr: 'مسدس تكتيكي',
+    nameEn: 'Tactical Pistol',
+    ammoInMag: 12,
+    magSize: 12,
+    reserveAmmo: 84,
+    isReloading: false,
+    reloadProgress: 0,
+    targetsHit: 0,
+    totalTargets: 6,
+  },
   toastMessage: null,
 };
 
@@ -151,6 +163,7 @@ export default function App() {
   const [portraitHint, setPortraitHint] = useState(isNarrowPortraitMobile);
   const touchOverriddenRef = useRef(false);
   const [contextLost, setContextLost] = useState(false);
+  const [worldReady, setWorldReady] = useState(false);
 
   const saveCurrentGame = useCallback(() => {
     if (!engineRef.current) return;
@@ -197,6 +210,10 @@ export default function App() {
     mpClientRef.current = mp;
     setMpSnapshot(mp.getSnapshot());
 
+    const readyFallbackTimer = window.setTimeout(() => {
+      setWorldReady(true);
+    }, 2500);
+
     const engine = new OpenWorldEngine(
       mount,
       {
@@ -204,6 +221,11 @@ export default function App() {
         onContextLost: (lost) => setContextLost(lost),
         onOpenDialogue: (session) => setDialogue(session),
         onLocalPose: (pose) => mpClientRef.current?.sendLocalPose(pose),
+        onReady: () => {
+          clearTimeout(readyFallbackTimer);
+          setWorldReady(true);
+        },
+        onGraphicsChange: (nextGfx) => setGraphics(nextGfx),
       },
       initialSave,
     );
@@ -225,6 +247,7 @@ export default function App() {
     }
 
     return () => {
+      clearTimeout(readyFallbackTimer);
       cancelProbe();
       mp.dispose();
       mpClientRef.current = null;
@@ -468,6 +491,24 @@ export default function App() {
         className="w-full h-full"
       />
 
+      {!worldReady && (
+        <div
+          data-testid="loading-screen"
+          className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-[#0b0f16] text-center p-6"
+        >
+          <div className="w-10 h-10 rounded-full border-2 border-amber-400/25 border-t-amber-400 animate-spin mb-4" />
+          <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-wider text-white">
+            FX: LOST HORIZON
+          </h2>
+          <p className="mt-1 text-xs text-amber-400/90 tracking-widest">
+            Developer: FX HAMZA
+          </p>
+          <p className="mt-3 text-xs sm:text-sm text-slate-300">
+            جاري تهيئة العالم المفتوح ثلاثي الأبعاد...
+          </p>
+        </div>
+      )}
+
       {contextLost && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0b0f16]/90 text-center p-6">
           <div className="max-w-sm rounded-xl bg-[#111824] border border-white/15 p-6">
@@ -533,7 +574,8 @@ export default function App() {
             onOpenMap={() => setMapOpen(true)}
             onInteract={() => engineRef.current?.triggerInteract()}
             onToggleVehicle={() => engineRef.current?.toggleVehicle()}
-            onSafeRespawn={() => engineRef.current?.triggerSafeRespawn()}
+            onReloadWeapon={() => engineRef.current?.reloadActiveWeapon()}
+            onSwitchWeapon={() => engineRef.current?.switchWeapon()}
             onRetryReconnect={() => {
               void mpClientRef.current?.retryReconnectNow();
             }}
@@ -553,12 +595,15 @@ export default function App() {
               }
               onInteract={() => engineRef.current?.triggerInteract()}
               onToggleVehicle={() => engineRef.current?.toggleVehicle()}
-              onSafeRespawn={() => engineRef.current?.triggerSafeRespawn()}
+              onFireWeapon={() => engineRef.current?.fireActiveWeapon()}
+              onReloadWeapon={() => engineRef.current?.reloadActiveWeapon()}
+              onSwitchWeapon={() => engineRef.current?.switchWeapon()}
               onOrbitCamera={(dx, dy) => engineRef.current?.orbitCamera(dx, dy)}
               canInteract={snapshot.nearbyInteractable !== null}
               canEnterVehicle={snapshot.nearbyVehicle !== null}
               inVehicle={snapshot.inVehicle !== null}
               autoSprintLocked={snapshot.autoSprintLocked}
+              weapon={snapshot.weapon}
             />
           )}
         </>
@@ -606,6 +651,10 @@ export default function App() {
             else setGameState('playing');
           }}
           onRestart={handleRestart}
+          onSafeRespawn={() => {
+            engineRef.current?.triggerSafeRespawn();
+            setGameState('playing');
+          }}
           onResetSave={handleResetSave}
           onReturnTitle={() => {
             saveCurrentGame();

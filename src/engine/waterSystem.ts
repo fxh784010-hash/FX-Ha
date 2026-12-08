@@ -12,7 +12,7 @@ export function createWaterSystem(
   scene: THREE.Scene,
   waterNormal: THREE.CanvasTexture,
 ): WaterSystem {
-  const geo = new THREE.PlaneGeometry(760, 760, 48, 48);
+  const geo = new THREE.PlaneGeometry(760, 760, 24, 24);
   geo.rotateX(-Math.PI / 2);
 
   const timeUniform = { value: 0 };
@@ -61,10 +61,13 @@ export function createWaterSystem(
       // Snap water grid in 16m steps so waves stay anchored in world space while covering visible horizon
       mesh.position.x = Math.round(playerX / 16) * 16;
       mesh.position.z = Math.round(playerZ / 16) * 16;
+      mesh.receiveShadow = settings.shadowsEnabled;
       waterNormal.offset.set(elapsed * 0.018, elapsed * 0.012);
       mat.color.copy(nightWater).lerp(dayWater, daylight);
-      mat.roughness = settings.waterReflections ? 0.12 : 0.38;
-      mat.envMapIntensity = settings.waterReflections ? 1.35 : 0.45;
+      mat.roughness = settings.waterReflections ? 0.12 : 0.42;
+      mat.metalness = settings.waterReflections ? 0.35 : 0.1;
+      mat.envMapIntensity = settings.waterReflections ? 1.35 : 0.25;
+      mat.normalScale.setScalar(settings.waterReflections ? 0.45 : 0.16);
     },
     dispose: () => {
       geo.dispose();

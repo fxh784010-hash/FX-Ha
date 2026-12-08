@@ -1,6 +1,6 @@
 import { DEFAULT_AUDIO_SETTINGS } from '../game/worldData';
 import { clamp, waterProximityAt } from './terrainMath';
-import type { AudioSettings, BiomeId } from './types';
+import type { AudioSettings, BiomeId, WeaponId } from './types';
 
 export function computeSpatialAttenuation(
   dist: number,
@@ -23,7 +23,8 @@ export function isNightTime(timeOfDay: number): boolean {
  * 100% procedural multi-channel Web Audio API soundscape with spatial distance attenuation:
  * - Environment bus: mountain wind, forest birds, spatial river/lake water, night crickets, calm village ambience
  * - Vehicle bus: engine ignition crank, reactive engine hum, acceleration/braking tire hiss, crash impact, door latch
- * - Character/SFX bus: terrain-specific footsteps (grass, asphalt, dirt, water), sprint stride, jump/land, doors, NPC talk, discovery, mission success
+ * - Character/SFX bus: terrain-specific footsteps, sprint stride, jump/land, doors, NPC talk, discovery, mission success
+ * - Weapons bus: tactical pistol & carbine shots, magazine reload latch, spatial target hits
  */
 export class ProceduralAudioEngine {
   private ctx: AudioContext | null = null;
@@ -31,6 +32,7 @@ export class ProceduralAudioEngine {
   private envBus: GainNode | null = null;
   private vehicleBus: GainNode | null = null;
   private charBus: GainNode | null = null;
+  private weaponsBus: GainNode | null = null;
 
   private windGain: GainNode | null = null;
   private windFilter: BiquadFilterNode | null = null;
@@ -65,10 +67,12 @@ export class ProceduralAudioEngine {
       this.envBus = this.ctx.createGain();
       this.vehicleBus = this.ctx.createGain();
       this.charBus = this.ctx.createGain();
+      this.weaponsBus = this.ctx.createGain();
 
       this.envBus.connect(this.masterGain);
       this.vehicleBus.connect(this.masterGain);
       this.charBus.connect(this.masterGain);
+      this.weaponsBus.connect(this.masterGain);
       this.masterGain.connect(this.ctx.destination);
 
       this.syncBuses();
@@ -88,6 +92,11 @@ export class ProceduralAudioEngine {
       environmentVolume: clamp(partial.environmentVolume ?? this.audioSettings.environmentVolume, 0, 1),
       vehicleVolume: clamp(partial.vehicleVolume ?? this.audioSettings.vehicleVolume, 0, 1),
       characterVolume: clamp(partial.characterVolume ?? this.audioSettings.characterVolume, 0, 1),
+      weaponsVolume: clamp(
+        partial.weaponsVolume ?? this.audioSettings.weaponsVolume ?? 0.8,
+        0,
+        1,
+      ),
     };
     this.syncBuses();
   }
@@ -107,7 +116,16 @@ export class ProceduralAudioEngine {
   }
 
   private syncBuses(): void {
-    if (!this.ctx || !this.masterGain || !this.envBus || !this.vehicleBus || !this.charBus) return;
+    if (
+      !this.ctx ||
+      !this.masterGain ||
+      !this.envBus ||
+      !this.vehicleBus ||
+      !this.charBus ||
+      !this.weaponsBus
+    ) {
+      return;
+    }
     const now = this.ctx.currentTime;
     const masterTarget =
       this.audioSettings.muted || this.paused ? 0 : this.audioSettings.masterVolume;
@@ -115,6 +133,7 @@ export class ProceduralAudioEngine {
     this.envBus.gain.setTargetAtTime(this.audioSettings.environmentVolume, now, 0.06);
     this.vehicleBus.gain.setTargetAtTime(this.audioSettings.vehicleVolume, now, 0.06);
     this.charBus.gain.setTargetAtTime(this.audioSettings.characterVolume, now, 0.06);
+    this.weaponsBus.gain.setTargetAtTime(this.audioSettings.weaponsVolume ?? 0.8, now, 0.06);
   }
 
   private isAudible(): boolean {
@@ -603,6 +622,100 @@ export class ProceduralAudioEngine {
       osc.start(t);
       osc.stop(t + 0.05);
     }
+  }
+
+  public playWeaponShot(weaponId: WeaponId): void {
+    if (!this.ctx || !this.weaponsBus || !this.noiseBuffer || !this.isAudible()) return;
+    const now = this.ctx.currentTime;
+    const isCarbine = weaponId === 'carbine';
+
+    // 1. Crisp supersonic crack noise burst
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(isCarbine ? 1650 : 1250, now);
+    filter.frequency.exponentialRampToValueAtTime(340, now + 0.14);
+    filter.Q.value = 0.85;
+
+    const nGain = this.ctx.createGain();
+    nGain.gain.setValueAtTime(isCarbine ? 0.32 : 0.24, now);
+    nGain.gain.exponentialRampToValueAtTime(0.001, now + (isCarbine ? 0.16 : 0.12));
+
+    src.connect(filter);
+    filter.connect(nGain);
+    nGain.connect(this.weaponsBus);
+    src.start(now, Math.random() * 0.4, 0.18);
+
+    // 2. Low punch body thump
+    const thump = this.ctx.createOscillator();
+    const tGain = this.ctx.createGain();
+    thump.type = 'triangle';
+    thump.frequency.setValueAtTime(isCarbine ? 185 : 155, now);
+    thump.frequency.exponentialRampToValueAtTime(42, now + 0.09);
+    tGain.gain.setValueAtTime(isCarbine ? 0.22 : 0.18, now);
+    tGain.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+    thump.connect(tGain);
+    tGain.connect(this.weaponsBus);
+    thump.start(now);
+    thump.stop(now + 0.11);
+  }
+
+  public playWeaponReload(): void {
+    if (!this.ctx || !this.weaponsBus || !this.isAudible()) return;
+    const now = this.ctx.currentTime;
+    const clicks = [
+      { t: 0, f1: 320, f2: 190 },
+      { t: 0.28, f1: 420, f2: 640 },
+    ];
+    for (const c of clicks) {
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'square';
+      osc.frequency.setValueAtTime(c.f1, now + c.t);
+      osc.frequency.exponentialRampToValueAtTime(c.f2, now + c.t + 0.06);
+      gain.gain.setValueAtTime(0.08, now + c.t);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + c.t + 0.075);
+      osc.connect(gain);
+      gain.connect(this.weaponsBus);
+      osc.start(now + c.t);
+      osc.stop(now + c.t + 0.08);
+    }
+  }
+
+  public playTargetHit(distance: number): void {
+    if (!this.ctx || !this.weaponsBus || !this.isAudible()) return;
+    const att = computeSpatialAttenuation(distance, 6, 95);
+    if (att <= 0.02) return;
+    const now = this.ctx.currentTime;
+
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(980, now);
+    osc.frequency.exponentialRampToValueAtTime(620, now + 0.14);
+    gain.gain.setValueAtTime(0.2 * att, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+    osc.connect(gain);
+    gain.connect(this.weaponsBus);
+    osc.start(now);
+    osc.stop(now + 0.17);
+  }
+
+  public playEmptyClick(): void {
+    if (!this.ctx || !this.weaponsBus || !this.isAudible()) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'square';
+    osc.frequency.setValueAtTime(520, now);
+    osc.frequency.exponentialRampToValueAtTime(240, now + 0.035);
+    gain.gain.setValueAtTime(0.07, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.04);
+    osc.connect(gain);
+    gain.connect(this.weaponsBus);
+    osc.start(now);
+    osc.stop(now + 0.045);
   }
 
   public dispose(): void {

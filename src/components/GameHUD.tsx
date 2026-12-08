@@ -4,13 +4,14 @@ import {
   Check,
   Compass,
   Copy,
+  Crosshair,
   Eye,
   EyeOff,
   Map as MapIcon,
-  Pause,
   RefreshCw,
-  RotateCcw,
+  RotateCw,
   Settings,
+  Target,
   Users,
   Volume2,
   VolumeX,
@@ -35,7 +36,8 @@ interface GameHUDProps {
   onOpenMap: () => void;
   onInteract: () => void;
   onToggleVehicle: () => void;
-  onSafeRespawn: () => void;
+  onReloadWeapon: () => void;
+  onSwitchWeapon: () => void;
   onRetryReconnect: () => void;
   onLeaveMultiplayer: () => void;
 }
@@ -58,7 +60,8 @@ export function GameHUD({
   onOpenMap,
   onInteract,
   onToggleVehicle,
-  onSafeRespawn,
+  onReloadWeapon,
+  onSwitchWeapon,
   onRetryReconnect,
   onLeaveMultiplayer,
 }: GameHUDProps) {
@@ -102,6 +105,22 @@ export function GameHUD({
 
   return (
     <div className="fixed inset-0 z-10 pointer-events-none flex flex-col justify-between p-2.5 sm:p-5">
+      {/* Crisp subtle crosshair reticle when on foot */}
+      {!snapshot.inVehicle && (
+        <div
+          aria-hidden="true"
+          className="fixed inset-0 pointer-events-none flex items-center justify-center"
+        >
+          <div className="relative w-5 h-5 flex items-center justify-center opacity-75">
+            <span className="w-1 h-1 rounded-full bg-amber-300 shadow" />
+            <span className="absolute top-0 w-px h-1.5 bg-white/85" />
+            <span className="absolute bottom-0 w-px h-1.5 bg-white/85" />
+            <span className="absolute left-0 h-px w-1.5 bg-white/85" />
+            <span className="absolute right-0 h-px w-1.5 bg-white/85" />
+          </div>
+        </div>
+      )}
+
       {/* Top Row: Left Identity, Money & Quest | Right Minimap & Controls */}
       <div className="flex items-start justify-between gap-2.5">
         <div className="flex flex-col gap-1.5 pointer-events-auto max-w-[245px] sm:max-w-xs">
@@ -251,6 +270,52 @@ export function GameHUD({
               <span className="truncate">{activeMission.titleAr}</span>
             </div>
           ) : null}
+
+          {!snapshot.inVehicle && (
+            <div
+              data-testid="hud-weapon-card"
+              className="bg-[#0b0f16]/82 border border-white/12 rounded-lg px-2.5 py-1.5 text-[11px] shadow flex items-center justify-between gap-2"
+            >
+              <div className="flex items-center gap-1.5 min-w-0">
+                <Crosshair className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span className="font-semibold text-white truncate">
+                  {snapshot.weapon.nameAr}
+                </span>
+                <span className="font-mono-hud text-amber-300 font-bold shrink-0">
+                  {snapshot.weapon.isReloading
+                    ? 'تعبئة...'
+                    : `${snapshot.weapon.ammoInMag}/${snapshot.weapon.reserveAmmo}`}
+                </span>
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <span
+                  title="أهداف الرماية المصابة"
+                  className="hidden sm:inline-flex items-center gap-0.5 font-mono-hud text-[10px] text-emerald-300 mr-0.5"
+                >
+                  <Target className="w-3 h-3" />
+                  {snapshot.weapon.targetsHit}/{snapshot.weapon.totalTargets}
+                </span>
+                <button
+                  type="button"
+                  onClick={onReloadWeapon}
+                  aria-label="تعبئة السلاح · Reload Weapon"
+                  title="تعبئة (R)"
+                  className="p-1 rounded bg-white/8 hover:bg-white/18 text-slate-200 cursor-pointer"
+                >
+                  <RotateCw className={`w-3 h-3 ${snapshot.weapon.isReloading ? 'animate-spin text-amber-400' : ''}`} />
+                </button>
+                <button
+                  type="button"
+                  onClick={onSwitchWeapon}
+                  aria-label="تبديل السلاح · Switch Weapon"
+                  title="تبديل السلاح (Q)"
+                  className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 font-mono-hud text-[10px] text-sky-300 font-bold cursor-pointer"
+                >
+                  {snapshot.weapon.activeId === 'pistol' ? '1' : '2'}
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Top-Right Minimap & Square Icon Controls */}
@@ -291,15 +356,6 @@ export function GameHUD({
               className="w-9 h-9 sm:w-10 sm:h-10 rounded-lg bg-[#0b0f16]/82 hover:bg-[#182234] border border-white/15 flex items-center justify-center text-slate-100 shadow cursor-pointer"
             >
               <EyeOff className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              onClick={onOpenPause}
-              aria-label="قائمة الإيقاف · Pause"
-              title="Pause (P)"
-              className="hidden sm:flex w-10 h-10 rounded-lg bg-[#0b0f16]/82 hover:bg-[#182234] border border-white/15 items-center justify-center text-slate-100 shadow cursor-pointer"
-            >
-              <Pause className="w-4 h-4" />
             </button>
           </div>
 
@@ -372,24 +428,6 @@ export function GameHUD({
             <span>{snapshot.nearbyInteractable.labelAr}</span>
           </button>
         )}
-
-        <div className="hidden lg:flex items-center gap-3 bg-[#0b0f16]/75 border border-white/10 rounded-lg px-3.5 py-1.5 text-xs text-slate-300 font-mono-hud pointer-events-auto">
-          <span>X {Math.round(snapshot.x)}</span>
-          <span className="text-slate-600" aria-hidden="true">·</span>
-          <span>Z {Math.round(snapshot.z)}</span>
-          <span className="text-slate-600" aria-hidden="true">·</span>
-          <span>Alt {Math.round(snapshot.y)}m</span>
-          <span className="text-slate-600" aria-hidden="true">·</span>
-          <button
-            type="button"
-            onClick={onSafeRespawn}
-            title="العودة إلى نقطة آمنة · Safe Respawn (R)"
-            className="inline-flex items-center gap-1 text-amber-400 hover:text-amber-300 cursor-pointer"
-          >
-            <RotateCcw className="w-3 h-3" />
-            <span>[R] نقطة آمنة</span>
-          </button>
-        </div>
       </div>
     </div>
   );

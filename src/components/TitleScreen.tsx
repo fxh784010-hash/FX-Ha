@@ -137,21 +137,6 @@ export function TitleScreen({
           </button>
         </div>
       </div>
-
-      {/* Clean single-line control hint */}
-      <div className="relative z-10 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] sm:text-xs text-slate-300/85">
-        <span>WASD حركة</span>
-        <span aria-hidden="true">·</span>
-        <span>Space قفز/فرامل</span>
-        <span aria-hidden="true">·</span>
-        <span>Shift ركض</span>
-        <span aria-hidden="true">·</span>
-        <span>E تفاعل</span>
-        <span aria-hidden="true">·</span>
-        <span>F سيارة</span>
-        <span aria-hidden="true">·</span>
-        <span>M الخريطة</span>
-      </div>
     </div>
   );
 }

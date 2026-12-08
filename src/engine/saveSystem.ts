@@ -31,6 +31,12 @@ export function isValidSaveData(raw: unknown): raw is SaveGameData {
     for (const k of ['masterVolume', 'environmentVolume', 'vehicleVolume', 'characterVolume']) {
       if (typeof a[k] !== 'number' || !Number.isFinite(a[k])) return false;
     }
+    if (
+      a.weaponsVolume !== undefined &&
+      (typeof a.weaponsVolume !== 'number' || !Number.isFinite(a.weaponsVolume))
+    ) {
+      return false;
+    }
   }
   return Array.isArray(obj.discoveredLandmarks) && Array.isArray(obj.completedMissions);
 }

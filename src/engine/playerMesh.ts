@@ -1,6 +1,14 @@
 import * as THREE from 'three';
 import type { PlayerPhysicsState } from './physics';
 
+export interface PlayerWeaponPose {
+  armed: boolean;
+  aimHoldTimer: number;
+  fireAnimTimer: number;
+  isReloading: boolean;
+  reloadProgress: number;
+}
+
 export interface PlayerMeshRig {
   root: THREE.Group;
   bodyPivot: THREE.Group;
@@ -9,7 +17,12 @@ export interface PlayerMeshRig {
   leftLeg: THREE.Object3D;
   rightLeg: THREE.Object3D;
   setVisible: (visible: boolean) => void;
-  updateAnimation: (state: PlayerPhysicsState, dt: number, elapsed: number) => void;
+  updateAnimation: (
+    state: PlayerPhysicsState,
+    dt: number,
+    elapsed: number,
+    weaponPose?: PlayerWeaponPose,
+  ) => void;
   dispose: () => void;
 }
 
@@ -168,8 +181,8 @@ export function createPlayerMesh(contactShadowTex: THREE.CanvasTexture): PlayerM
     upperPivot.add(pivot);
     return pivot;
   };
-  const leftArm = makeArm(-1);
-  const rightArm = makeArm(1);
+  const leftArm = makeArm(1);
+  const rightArm = makeArm(-1);
 
   // 7-8. Articulated Legs + Knee Pad + Expedition Boots
   const makeLeg = (side: number) => {
@@ -193,8 +206,8 @@ export function createPlayerMesh(contactShadowTex: THREE.CanvasTexture): PlayerM
     bodyPivot.add(pivot);
     return pivot;
   };
-  const leftLeg = makeLeg(-1);
-  const rightLeg = makeLeg(1);
+  const leftLeg = makeLeg(1);
+  const rightLeg = makeLeg(-1);
 
   let squashY = 1;
   let squashXZ = 1;
@@ -204,7 +217,12 @@ export function createPlayerMesh(contactShadowTex: THREE.CanvasTexture): PlayerM
     root.visible = visible;
   };
 
-  const updateAnimation = (state: PlayerPhysicsState, dt: number, elapsed: number) => {
+  const updateAnimation = (
+    state: PlayerPhysicsState,
+    dt: number,
+    elapsed: number,
+    weaponPose?: PlayerWeaponPose,
+  ) => {
     root.position.set(state.x, state.y, state.z);
     bodyPivot.rotation.y = state.yaw;
 
@@ -227,29 +245,65 @@ export function createPlayerMesh(contactShadowTex: THREE.CanvasTexture): PlayerM
     leanAngle = THREE.MathUtils.damp(leanAngle, targetLean, 10, dt);
     upperPivot.rotation.x = leanAngle;
 
+    let strideSwing = 0;
+    let strideAmp = 0;
+    let idleBreathe = 0;
+
     if (!state.isGrounded && !state.isInWater) {
       leftLeg.rotation.x = THREE.MathUtils.damp(leftLeg.rotation.x, 0.52, 10, dt);
       rightLeg.rotation.x = THREE.MathUtils.damp(rightLeg.rotation.x, -0.4, 10, dt);
       leftArm.rotation.x = THREE.MathUtils.damp(leftArm.rotation.x, -0.75, 10, dt);
-      rightArm.rotation.x = THREE.MathUtils.damp(rightArm.rotation.x, -0.75, 10, dt);
+      if (!weaponPose?.armed) {
+        rightArm.rotation.x = THREE.MathUtils.damp(rightArm.rotation.x, -0.75, 10, dt);
+      }
       bodyPivot.position.y = THREE.MathUtils.damp(bodyPivot.position.y, 0, 12, dt);
     } else if (isMoving) {
       // Gait phase synced cleanly to actual distanceMoved so feet never skate
       const strideFreq = state.isSprinting ? 2.6 : 2.15;
-      const swing = Math.sin(state.distanceMoved * strideFreq);
-      const amp = THREE.MathUtils.clamp(horizSpeed / 7.5, 0.35, 1.08);
-      leftLeg.rotation.x = swing * 0.78 * amp;
-      rightLeg.rotation.x = -swing * 0.78 * amp;
-      leftArm.rotation.x = -swing * 0.68 * amp;
-      rightArm.rotation.x = swing * 0.68 * amp;
-      bodyPivot.position.y = Math.abs(Math.cos(state.distanceMoved * strideFreq)) * 0.085 * amp;
+      strideSwing = Math.sin(state.distanceMoved * strideFreq);
+      strideAmp = THREE.MathUtils.clamp(horizSpeed / 7.5, 0.35, 1.08);
+      leftLeg.rotation.x = strideSwing * 0.78 * strideAmp;
+      rightLeg.rotation.x = -strideSwing * 0.78 * strideAmp;
+      leftArm.rotation.x = -strideSwing * 0.68 * strideAmp;
+      if (!weaponPose?.armed) {
+        rightArm.rotation.x = strideSwing * 0.68 * strideAmp;
+      }
+      bodyPivot.position.y =
+        Math.abs(Math.cos(state.distanceMoved * strideFreq)) * 0.085 * strideAmp;
     } else {
-      const breathe = Math.sin(elapsed * 2.2) * 0.025;
+      idleBreathe = Math.sin(elapsed * 2.2) * 0.025;
       leftLeg.rotation.x = THREE.MathUtils.damp(leftLeg.rotation.x, 0, 12, dt);
       rightLeg.rotation.x = THREE.MathUtils.damp(rightLeg.rotation.x, 0, 12, dt);
-      leftArm.rotation.x = THREE.MathUtils.damp(leftArm.rotation.x, breathe, 10, dt);
-      rightArm.rotation.x = THREE.MathUtils.damp(rightArm.rotation.x, -breathe, 10, dt);
-      bodyPivot.position.y = breathe * 0.4;
+      leftArm.rotation.x = THREE.MathUtils.damp(leftArm.rotation.x, idleBreathe, 10, dt);
+      if (!weaponPose?.armed) {
+        rightArm.rotation.x = THREE.MathUtils.damp(rightArm.rotation.x, -idleBreathe, 10, dt);
+      }
+      bodyPivot.position.y = idleBreathe * 0.4;
+    }
+
+    if (weaponPose?.armed) {
+      let targetRightX = isMoving
+        ? -0.42 + strideSwing * 0.24 * strideAmp
+        : -0.38 - idleBreathe;
+      let targetRightZ = 0;
+
+      if (weaponPose.isReloading) {
+        targetRightX = -0.58 - Math.sin(weaponPose.reloadProgress * Math.PI) * 0.48;
+        targetRightZ = 0.26;
+      } else if (weaponPose.aimHoldTimer > 0 || weaponPose.fireAnimTimer > 0) {
+        targetRightX = -1.45 - weaponPose.fireAnimTimer * 2.2;
+        targetRightZ = -0.08;
+      }
+
+      rightArm.rotation.x = THREE.MathUtils.damp(
+        rightArm.rotation.x,
+        targetRightX,
+        weaponPose.fireAnimTimer > 0 ? 28 : 16,
+        dt,
+      );
+      rightArm.rotation.z = THREE.MathUtils.damp(rightArm.rotation.z, targetRightZ, 16, dt);
+    } else {
+      rightArm.rotation.z = THREE.MathUtils.damp(rightArm.rotation.z, 0, 12, dt);
     }
   };
 

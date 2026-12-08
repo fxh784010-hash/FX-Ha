@@ -6,15 +6,18 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronsUp,
+  Crosshair,
   Hand,
   Octagon,
-  RotateCcw,
+  Repeat,
+  RotateCw,
 } from 'lucide-react';
 import {
   createAutoSprintState,
   updateAutoSprintOnStickMove,
   updateAutoSprintOnStickRelease,
 } from '../engine/autoSprint';
+import type { WeaponSnapshot } from '../engine/types';
 
 interface TouchControlsProps {
   onMove: (x: number, y: number) => void;
@@ -23,12 +26,15 @@ interface TouchControlsProps {
   onJump: (held: boolean, justPressed: boolean) => void;
   onInteract: () => void;
   onToggleVehicle: () => void;
-  onSafeRespawn: () => void;
+  onFireWeapon: () => void;
+  onReloadWeapon: () => void;
+  onSwitchWeapon: () => void;
   onOrbitCamera: (dx: number, dy: number) => void;
   canInteract: boolean;
   canEnterVehicle: boolean;
   inVehicle: boolean;
   autoSprintLocked: boolean;
+  weapon: WeaponSnapshot;
 }
 
 export function TouchControls({
@@ -38,12 +44,15 @@ export function TouchControls({
   onJump,
   onInteract,
   onToggleVehicle,
-  onSafeRespawn,
+  onFireWeapon,
+  onReloadWeapon,
+  onSwitchWeapon,
   onOrbitCamera,
   canInteract,
   canEnterVehicle,
   inVehicle,
   autoSprintLocked,
+  weapon,
 }: TouchControlsProps) {
   const [knobOffset, setKnobOffset] = useState({ x: 0, y: 0 });
   const [inSprintZone, setInSprintZone] = useState(false);
@@ -255,15 +264,6 @@ export function TouchControls({
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={onSafeRespawn}
-                aria-label="إعادة إلى نقطة آمنة · Safe Respawn"
-                className="w-10 h-10 rounded-full bg-[#0b0f16]/75 active:scale-95 border border-white/20 flex items-center justify-center text-slate-200 shadow-lg cursor-pointer"
-              >
-                <RotateCcw className="w-4 h-4" />
-              </button>
-
-              <button
-                type="button"
                 onClick={onToggleVehicle}
                 aria-label="الخروج من السيارة · Exit Vehicle"
                 className="h-10 px-3.5 rounded-full bg-rose-500/90 active:scale-95 border-2 border-white/80 flex items-center gap-1.5 text-xs font-bold text-white shadow-lg cursor-pointer"
@@ -337,17 +337,15 @@ export function TouchControls({
         <>
           {/* On-Foot Bottom-Left Virtual Joystick with PUBG/Free-Fire Auto-Sprint Lock Zone */}
           <div className="fixed bottom-4 left-4 sm:bottom-6 sm:left-6 z-20 flex flex-col items-center gap-1.5 pointer-events-none">
-            <div
-              data-testid="autosprint-indicator"
-              className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold flex items-center gap-1 transition-colors ${
-                autoSprintLocked || inSprintZone
-                  ? 'bg-amber-500 text-slate-950 border-white/80 shadow'
-                  : 'bg-[#0b0f16]/65 text-slate-300 border-white/15'
-              }`}
-            >
-              <ChevronsUp className="w-3 h-3" />
-              <span>{autoSprintLocked ? 'ركض تلقائي مفعل' : 'اسحب للأعلى للركض'}</span>
-            </div>
+            {(autoSprintLocked || inSprintZone) && (
+              <div
+                data-testid="autosprint-indicator"
+                className="px-2 py-0.5 rounded-md border text-[10px] font-semibold flex items-center gap-1 bg-amber-500 text-slate-950 border-white/80 shadow"
+              >
+                <ChevronsUp className="w-3 h-3" />
+                <span>{autoSprintLocked ? 'ركض تلقائي' : 'منطقة الركض'}</span>
+              </div>
+            )}
 
             <div
               role="slider"
@@ -380,25 +378,15 @@ export function TouchControls({
             </div>
           </div>
 
-          {/* On-Foot Bottom-Right Action Buttons */}
-          <div className="fixed bottom-4 right-4 sm:bottom-6 sm:right-6 z-20 flex flex-col items-end gap-2.5 pointer-events-none">
-            <div className="flex items-center gap-2.5 pointer-events-auto">
-              <button
-                type="button"
-                onClick={onSafeRespawn}
-                aria-label="إعادة إلى نقطة آمنة · Safe Respawn"
-                title="إعادة إلى نقطة آمنة · Safe Respawn"
-                className="w-11 h-11 rounded-full bg-[#0b0f16]/75 hover:bg-[#161e2c] active:scale-95 border border-white/20 flex items-center justify-center text-slate-200 shadow-lg cursor-pointer"
-              >
-                <RotateCcw className="w-4 h-4" />
-              </button>
-
+          {/* On-Foot Bottom-Right Combat & Action Controls */}
+          <div className="fixed bottom-4 right-4 sm:bottom-6 sm:right-6 z-20 flex flex-col items-end gap-2 pointer-events-none">
+            <div className="flex items-center gap-2 pointer-events-auto">
               {canEnterVehicle && (
                 <button
                   type="button"
                   onClick={onToggleVehicle}
                   aria-label="ركوب السيارة · Enter Vehicle"
-                  className="h-11 px-3.5 rounded-full active:scale-95 border-2 bg-emerald-500/90 border-white/80 text-slate-950 flex items-center gap-1.5 text-xs font-bold shadow-lg cursor-pointer"
+                  className="h-11 px-3 rounded-xl active:scale-95 border-2 bg-emerald-500/90 border-white/80 text-slate-950 flex items-center gap-1.5 text-xs font-bold shadow-lg cursor-pointer"
                 >
                   <Car className="w-4 h-4" />
                   <span>ركوب</span>
@@ -410,14 +398,48 @@ export function TouchControls({
                   type="button"
                   onClick={onInteract}
                   aria-label="تفاعل · Interact"
-                  className="w-12 h-12 rounded-full bg-sky-500/90 active:scale-95 border-2 border-white/75 flex items-center justify-center text-slate-950 shadow-lg cursor-pointer"
+                  className="w-11 h-11 rounded-full bg-sky-500/90 active:scale-95 border-2 border-white/75 flex items-center justify-center text-slate-950 shadow-lg cursor-pointer"
                 >
                   <Hand className="w-5 h-5" />
                 </button>
               )}
+
+              <button
+                type="button"
+                onClick={onSwitchWeapon}
+                aria-label="تبديل السلاح · Switch Weapon"
+                className="h-10 px-2.5 rounded-xl bg-[#0b0f16]/82 active:scale-95 border border-white/25 flex items-center gap-1 text-[11px] font-bold text-slate-100 shadow-lg cursor-pointer"
+              >
+                <Repeat className="w-3.5 h-3.5 text-sky-400" />
+                <span>{weapon.activeId === 'pistol' ? 'مسدس' : 'بندقية'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onReloadWeapon}
+                aria-label="إعادة تعبئة · Reload"
+                className="w-10 h-10 rounded-full bg-[#0b0f16]/82 active:scale-95 border border-white/25 flex items-center justify-center text-slate-100 shadow-lg cursor-pointer"
+              >
+                <RotateCw className={`w-4 h-4 ${weapon.isReloading ? 'animate-spin text-amber-400' : ''}`} />
+              </button>
             </div>
 
-            <div className="flex items-center gap-2.5 pointer-events-auto">
+            <div className="flex items-end gap-2.5 pointer-events-auto">
+              <button
+                type="button"
+                aria-label="إطلاق نار · Fire Weapon"
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  onFireWeapon();
+                }}
+                className="w-15 h-15 sm:w-16 sm:h-16 rounded-full active:scale-95 border-2 border-white/80 flex flex-col items-center justify-center font-bold text-xs shadow-xl cursor-pointer touch-none bg-rose-600/90 text-white"
+              >
+                <Crosshair className="w-5 h-5" />
+                <span className="text-[10px] font-mono-hud mt-0.5">
+                  {weapon.isReloading ? '...' : `${weapon.ammoInMag}/${weapon.magSize}`}
+                </span>
+              </button>
+
               <button
                 type="button"
                 aria-label="قفز · Jump"
@@ -430,7 +452,7 @@ export function TouchControls({
                   onJump(false, false);
                 }}
                 onPointerCancel={() => onJump(false, false)}
-                className="w-15 h-15 sm:w-16 sm:h-16 rounded-full active:scale-95 border-2 border-white/75 flex flex-col items-center justify-center font-bold text-xs shadow-xl cursor-pointer touch-none bg-amber-500/85 text-slate-950"
+                className="w-14 h-14 sm:w-15 sm:h-15 rounded-full active:scale-95 border-2 border-white/75 flex flex-col items-center justify-center font-bold text-xs shadow-xl cursor-pointer touch-none bg-amber-500/85 text-slate-950"
               >
                 <ArrowUp className="w-5 h-5" />
                 <span>قفز</span>

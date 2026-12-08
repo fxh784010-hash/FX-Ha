@@ -207,6 +207,7 @@ export interface LandmarkBuildResult {
   fireMeshes: THREE.Mesh[];
   windmillRotors: THREE.Object3D[];
   hiddenRelicMats: Map<string, THREE.MeshStandardMaterial>;
+  setShadowsEnabled: (enabled: boolean) => void;
   dispose: () => void;
 }
 
@@ -1591,6 +1592,96 @@ export function buildWorldLandmarks(textures: ProceduralTextureSet): LandmarkBui
     });
   }
 
+  // Spatial static mesh batching (80m cells) to cut ~220 individual building draw calls to ~35
+  group.updateMatrixWorld(true);
+  const _wPos = new THREE.Vector3();
+  for (const l of lanternLights) {
+    l.getWorldPosition(_wPos);
+    l.userData.wx = _wPos.x;
+    l.userData.wz = _wPos.z;
+    l.userData.baseIntensity = l.intensity || 1.8;
+  }
+
+  const fireSet = new Set<THREE.Object3D>(fireMeshes);
+  const rotorSet = new Set<THREE.Object3D>(windmillRotors);
+  const relicMatSet = new Set<THREE.Material>(hiddenRelicMats.values());
+
+  interface BatchBucket {
+    mat: THREE.Material;
+    geos: THREE.BufferGeometry[];
+    meshes: THREE.Mesh[];
+    castShadow: boolean;
+    receiveShadow: boolean;
+  }
+  const buckets = new Map<string, BatchBucket>();
+
+  group.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (!mesh.isMesh || (mesh as THREE.InstancedMesh).isInstancedMesh) return;
+    if (fireSet.has(mesh)) return;
+    if (Array.isArray(mesh.material) || !mesh.material) return;
+    if (relicMatSet.has(mesh.material)) return;
+    // Skip anything inside an animated windmill rotor
+    let cur: THREE.Object3D | null = mesh;
+    while (cur) {
+      if (rotorSet.has(cur)) return;
+      cur = cur.parent;
+    }
+
+    const posAttr = mesh.geometry.attributes.position;
+    if (!posAttr || !mesh.geometry.attributes.uv || !mesh.geometry.attributes.normal) return;
+
+    mesh.getWorldPosition(_wPos);
+    const cellX = Math.round(_wPos.x / 80);
+    const cellZ = Math.round(_wPos.z / 80);
+    const key = `${cellX},${cellZ}:${mesh.material.uuid}`;
+    let bucket = buckets.get(key);
+    if (!bucket) {
+      bucket = {
+        mat: mesh.material,
+        geos: [],
+        meshes: [],
+        castShadow: false,
+        receiveShadow: false,
+      };
+      buckets.set(key, bucket);
+    }
+
+    let g = mesh.geometry.index ? mesh.geometry.toNonIndexed() : mesh.geometry.clone();
+    // Ensure consistent attributes for merging (keep only position, normal, uv)
+    for (const attrName of Object.keys(g.attributes)) {
+      if (attrName !== 'position' && attrName !== 'normal' && attrName !== 'uv') {
+        g.deleteAttribute(attrName);
+      }
+    }
+    g.applyMatrix4(mesh.matrixWorld);
+    bucket.geos.push(g);
+    bucket.meshes.push(mesh);
+    if (mesh.castShadow) bucket.castShadow = true;
+    if (mesh.receiveShadow) bucket.receiveShadow = true;
+  });
+
+  const shadowMeshes: THREE.Mesh[] = [];
+  for (const bucket of buckets.values()) {
+    if (bucket.geos.length < 2) {
+      for (const g of bucket.geos) g.dispose();
+      if (bucket.meshes[0]?.castShadow) shadowMeshes.push(bucket.meshes[0]);
+      continue;
+    }
+    const merged = mergeGeometries(bucket.geos, false);
+    for (const g of bucket.geos) g.dispose();
+    if (!merged) continue;
+    disposables.push(merged);
+    const mergedMesh = new THREE.Mesh(merged, bucket.mat);
+    mergedMesh.castShadow = bucket.castShadow;
+    mergedMesh.receiveShadow = bucket.receiveShadow;
+    if (bucket.castShadow) shadowMeshes.push(mergedMesh);
+    group.add(mergedMesh);
+    for (const orig of bucket.meshes) {
+      orig.parent?.remove(orig);
+    }
+  }
+
   return {
     group,
     boxColliders,
@@ -1600,6 +1691,11 @@ export function buildWorldLandmarks(textures: ProceduralTextureSet): LandmarkBui
     fireMeshes,
     windmillRotors,
     hiddenRelicMats,
+    setShadowsEnabled: (enabled: boolean) => {
+      for (let i = 0; i < shadowMeshes.length; i++) {
+        shadowMeshes[i].castShadow = enabled;
+      }
+    },
     dispose: () => {
       disposables.forEach((d) => d.dispose());
     },

@@ -24,6 +24,53 @@ export function resolveNpcBehaviorState(input: NpcStateEvalInput): NpcBehaviorSt
   return 'Walking';
 }
 
+export interface NpcStuckState {
+  stuckTimer: number;
+  detourTimer: number;
+  detourSign: 1 | -1;
+}
+
+export function createNpcStuckState(): NpcStuckState {
+  return {
+    stuckTimer: 0,
+    detourTimer: 0,
+    detourSign: 1,
+  };
+}
+
+/**
+ * Tracks actual horizontal displacement while walking so blocked NPCs pick a tangent
+ * detour instead of spinning or stalling against obstacles/vehicles.
+ */
+export function updateNpcStuckState(
+  state: NpcStuckState,
+  movedDist: number,
+  targetSpeed: number,
+  dt: number,
+): { shouldSkipWaypoint: boolean } {
+  if (state.detourTimer > 0) {
+    state.detourTimer = Math.max(0, state.detourTimer - dt);
+  }
+  const expected = Math.max(0.05, targetSpeed * dt);
+  if (movedDist < expected * 0.22) {
+    state.stuckTimer += dt;
+    if (state.stuckTimer >= 0.95) {
+      state.stuckTimer = 0;
+      if (state.detourTimer <= 0) {
+        state.detourTimer = 1.15;
+        state.detourSign = state.detourSign === 1 ? -1 : 1;
+        return { shouldSkipWaypoint: false };
+      }
+      // Still blocked after detour -> advance to next waypoint cleanly
+      state.detourTimer = 0;
+      return { shouldSkipWaypoint: true };
+    }
+  } else {
+    state.stuckTimer = Math.max(0, state.stuckTimer - dt * 1.5);
+  }
+  return { shouldSkipWaypoint: false };
+}
+
 /**
  * Computes a collision-avoiding step vector toward (tx, tz) around buildings, props, and parked cars.
  */
@@ -37,12 +84,21 @@ export function computeNpcSteeredStep(
   circleColliders: ColliderCircle[],
   boxColliders: ColliderBox[],
   selfId: string,
+  detourSign: 1 | -1 | 0 = 0,
 ): { nx: number; nz: number; moveX: number; moveZ: number } {
   const dx = tx - x;
   const dz = tz - z;
   const dist = Math.hypot(dx, dz) || 1;
   let dirX = dx / dist;
   let dirZ = dz / dist;
+
+  if (detourSign !== 0) {
+    // Tangent sidestep around blocking obstacle while maintaining subtle forward bias
+    const perpX = -dirZ * detourSign;
+    const perpZ = dirX * detourSign;
+    dirX = dirX * 0.25 + perpX * 0.95;
+    dirZ = dirZ * 0.25 + perpZ * 0.95;
+  }
 
   // Soft steering repulsion away from nearby circular obstacles (trees, stalls, parked cars)
   const avoidRadius = 1.1;
@@ -96,6 +152,21 @@ export function computeNpcSteeredStep(
       const d = Math.sqrt(distSq) || 0.001;
       nx += (ox / d) * (r - d);
       nz += (oz / d) * (r - d);
+    }
+  }
+
+  // Hard penetration resolution against nearby vehicles/trees so NPCs never clip inside parked cars
+  for (let i = 0; i < circleColliders.length; i++) {
+    const c = circleColliders[i];
+    if (c.id === selfId || c.id === `${selfId}-col`) continue;
+    const ox = nx - c.x;
+    const oz = nz - c.z;
+    const minDist = c.radius + 0.45;
+    const distSq = ox * ox + oz * oz;
+    if (distSq < minDist * minDist) {
+      const d = Math.sqrt(distSq) || 0.001;
+      nx = c.x + (ox / d) * minDist;
+      nz = c.z + (oz / d) * minDist;
     }
   }
 

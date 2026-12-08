@@ -5,6 +5,7 @@ import type {
   WorldHiddenSiteDef,
   WorldLandmark,
   WorldNpcDef,
+  WorldTargetDef,
   WorldVehicleDef,
 } from '../engine/types';
 
@@ -13,6 +14,7 @@ export const DEFAULT_AUDIO_SETTINGS: AudioSettings = {
   environmentVolume: 0.85,
   vehicleVolume: 0.8,
   characterVolume: 0.85,
+  weaponsVolume: 0.8,
   muted: false,
 };
 
@@ -194,6 +196,18 @@ export const WORLD_VEHICLES: WorldVehicleDef[] = [
     color: 0x15803d,
     maxSpeed: 18,
   },
+];
+
+/**
+ * Interactive Low-Poly shooting range targets set cleanly east of Frontier Outpost.
+ */
+export const WORLD_TARGETS: WorldTargetDef[] = [
+  { id: 'target-range-1', x: 25, z: -4, kind: 'bullseye', labelAr: 'هدف قريب 1' },
+  { id: 'target-range-2', x: 29, z: -7, kind: 'bullseye', labelAr: 'هدف متوسط 2' },
+  { id: 'target-range-3', x: 33, z: -3, kind: 'crate', labelAr: 'صندوق تدريب 3' },
+  { id: 'target-range-4', x: 36, z: -9, kind: 'bullseye', labelAr: 'هدف بعيد 4' },
+  { id: 'target-range-5', x: 27, z: 3, kind: 'crate', labelAr: 'صندوق تدريب 5' },
+  { id: 'target-range-6', x: 39, z: -2, kind: 'bullseye', labelAr: 'هدف احترافي 6' },
 ];
 
 export const WORLD_NPCS: WorldNpcDef[] = [

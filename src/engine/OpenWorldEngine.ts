@@ -4,6 +4,11 @@ import {
   detectSoftwareWebGL,
   getQualitySettings,
 } from './graphicsConfig';
+import {
+  createAutoQualityGovernor,
+  stepAutoQualityGovernor,
+  type AutoQualityGovernor,
+} from './autoQuality';
 import { createProceduralTextures, type ProceduralTextureSet } from './textures';
 import { createSkyAndLighting, type SkyLightingRig } from './skyAndLighting';
 import { createWaterSystem, type WaterSystem } from './waterSystem';
@@ -25,6 +30,18 @@ import { ProceduralAudioEngine } from './audioEngine';
 import { VehicleManager } from './vehicleSystem';
 import { NpcManager } from './npcSystem';
 import { RemotePlayerManager } from './remotePlayerSystem';
+import { WeaponSystem } from './weaponSystem';
+import {
+  WEAPON_SPECS,
+  createInitialWeaponState,
+  raycastShootableTargets,
+  startWeaponReload,
+  stepWeaponTimers,
+  switchActiveWeapon,
+  toWeaponSnapshot,
+  tryFireWeapon,
+  type WeaponRuntimeState,
+} from './weaponLogic';
 import type { LocalPosePayload, RemotePlayerSyncState } from '../multiplayer/multiplayerClient';
 import { getVehicleExitPosition } from './vehiclePhysics';
 import {
@@ -46,9 +63,11 @@ import {
   DEFAULT_AUDIO_SETTINGS,
   INITIAL_MISSIONS,
   WORLD_HIDDEN_SITES,
+  WORLD_TARGETS,
 } from '../game/worldData';
 import type {
   AudioSettings,
+  ColliderCircle,
   DialogueSession,
   FpsCapOption,
   GameState,
@@ -58,6 +77,7 @@ import type {
   PlayerStateSnapshot,
   QualityPreset,
   SaveGameData,
+  WeaponId,
 } from './types';
 
 export interface EngineCallbacks {
@@ -65,6 +85,8 @@ export interface EngineCallbacks {
   onContextLost: (lost: boolean) => void;
   onOpenDialogue: (session: DialogueSession) => void;
   onLocalPose?: (pose: LocalPosePayload) => void;
+  onReady?: () => void;
+  onGraphicsChange?: (settings: GraphicsSettings) => void;
 }
 
 export class OpenWorldEngine {
@@ -89,6 +111,9 @@ export class OpenWorldEngine {
   private playerRig: PlayerMeshRig;
   private cameraRig: ThirdPersonCameraRig;
   private audio: ProceduralAudioEngine;
+  private weaponSys: WeaponSystem;
+  private weaponState: WeaponRuntimeState;
+  private autoGov: AutoQualityGovernor;
 
   private playerState: PlayerPhysicsState;
   private activeVehicleId: string | null = null;
@@ -108,10 +133,12 @@ export class OpenWorldEngine {
   private isDraggingCam = false;
   private lastPointerX = 0;
   private lastPointerY = 0;
+  private pointerDownPos = { x: 0, y: 0 };
 
   // Loop & pacing
   private frameId = 0;
   private disposed = false;
+  private readySent = false;
   private lastTime = performance.now();
   private lastRenderTime = performance.now();
   private fpsAccum = 0;
@@ -131,6 +158,14 @@ export class OpenWorldEngine {
   private collisionAudioCooldown = 0;
   private resizeObserver: ResizeObserver;
 
+  // Reusable zero-GC buffers
+  private npcCircles: ColliderCircle[] = [];
+  private frameCircles: ColliderCircle[] = [];
+  private nearbyChunkCircles: ColliderCircle[] = [];
+  private lightSlots: Array<{ light: THREE.PointLight; distSq: number }> = [];
+  private readonly _camDir = new THREE.Vector3();
+  private readonly _muzzleWorld = new THREE.Vector3();
+
   constructor(
     container: HTMLElement,
     callbacks: EngineCallbacks,
@@ -144,6 +179,7 @@ export class OpenWorldEngine {
     const isAuto = savedQuality === 'auto';
     const resolvedPreset = isAuto ? autoDetectQualityPreset(this.isSoftwareGl) : savedQuality;
     this.settings = getQualitySettings(resolvedPreset, this.isSoftwareGl, isAuto);
+    this.autoGov = createAutoQualityGovernor(isAuto, resolvedPreset);
     this.fpsCap = initialSave?.settings.fpsCap ?? (this.isSoftwareGl ? 30 : 60);
 
     this.renderer = new THREE.WebGLRenderer({
@@ -174,7 +210,11 @@ export class OpenWorldEngine {
     this.water = createWaterSystem(this.scene, this.textures.waterNormal);
     this.propLib = createPropGeometryLibrary();
     this.landmarks = buildWorldLandmarks(this.textures);
+    this.landmarks.setShadowsEnabled(this.settings.shadowsEnabled);
     this.scene.add(this.landmarks.group);
+    for (let i = 0; i < this.landmarks.lanternLights.length; i++) {
+      this.lightSlots.push({ light: this.landmarks.lanternLights[i], distSq: Infinity });
+    }
 
     this.chunkMgr = new WorldChunkManager(
       this.scene,
@@ -239,6 +279,11 @@ export class OpenWorldEngine {
     this.playerRig = createPlayerMesh(this.textures.contactShadow);
     this.scene.add(this.playerRig.root);
 
+    this.weaponState = createInitialWeaponState(WORLD_TARGETS.length);
+    this.weaponSys = new WeaponSystem();
+    this.scene.add(this.weaponSys.worldGroup);
+    this.weaponSys.attachToArm(this.playerRig.rightArm);
+
     if (initialSave?.inVehicleId) {
       const veh = this.vehicleMgr.getVehicleById(initialSave.inVehicleId);
       if (veh) {
@@ -250,6 +295,7 @@ export class OpenWorldEngine {
         this.playerState.z = veh.z;
       }
     }
+    this.weaponSys.setEquippedVisible(!this.activeVehicleId);
 
     this.cameraRig = new ThirdPersonCameraRig();
     this.cameraRig.resetBehindPlayer(
@@ -286,15 +332,20 @@ export class OpenWorldEngine {
     return { ...this.settings };
   }
 
+  private applyResolvedQuality(resolved: QualityPreset, isAuto: boolean): void {
+    this.settings = getQualitySettings(resolved, this.isSoftwareGl, isAuto);
+    this.renderer.setPixelRatio(this.settings.pixelRatio);
+    this.renderer.shadowMap.enabled = this.settings.shadowsEnabled;
+    this.landmarks.setShadowsEnabled(this.settings.shadowsEnabled);
+    this.skyRig.applyQuality(this.settings);
+    this.chunkMgr.rebuildForQuality(this.playerState.x, this.playerState.z, this.settings);
+  }
+
   public setQualityPreset(preset: QualityPreset | 'auto'): void {
     const isAuto = preset === 'auto';
     const resolved = isAuto ? autoDetectQualityPreset(this.isSoftwareGl) : preset;
-    this.settings = getQualitySettings(resolved, this.isSoftwareGl, isAuto);
-
-    this.renderer.setPixelRatio(this.settings.pixelRatio);
-    this.renderer.shadowMap.enabled = this.settings.shadowsEnabled;
-    this.skyRig.applyQuality(this.settings);
-    this.chunkMgr.rebuildForQuality(this.playerState.x, this.playerState.z, this.settings);
+    this.autoGov = createAutoQualityGovernor(isAuto, resolved);
+    this.applyResolvedQuality(resolved, isAuto);
   }
 
   public setFpsCap(cap: FpsCapOption): void {
@@ -443,6 +494,7 @@ export class OpenWorldEngine {
       this.touchDrive = { throttle: 0, steer: 0, brake: false };
       this.autoSprintLocked = false;
       this.playerRig.setVisible(true);
+      this.weaponSys.setEquippedVisible(true);
       this.audio.playVehicleDoor(false);
       this.audio.updateVehicleEngine(false, 0, 0, false);
       this.showToast('خرجت من المركبة · Exited Vehicle');
@@ -457,12 +509,108 @@ export class OpenWorldEngine {
       this.touchDrive = { throttle: 0, steer: 0, brake: false };
       this.autoSprintLocked = false;
       this.playerRig.setVisible(false);
+      this.weaponSys.setEquippedVisible(false);
       this.audio.playVehicleDoor(true);
       this.audio.playEngineStart();
       this.completeMission('drive-vehicle');
       this.showToast(`ركبت ${nearVeh.nameAr} · Entered ${nearVeh.nameEn}`);
       this.pushHudSnapshot(true);
     }
+  }
+
+  public fireActiveWeapon(): void {
+    if (this.gameState !== 'playing' || this.activeVehicleId) return;
+    this.audio.unlock();
+    const outcome = tryFireWeapon(this.weaponState, false);
+    if (outcome === 'empty') {
+      this.audio.playEmptyClick();
+      this.reloadActiveWeapon();
+      return;
+    }
+    if (outcome !== 'fired') return;
+
+    // Face camera look direction crisply when firing while stationary
+    if (Math.hypot(this.playerState.vx, this.playerState.vz) < 0.8) {
+      this.playerState.yaw = this.cameraRig.yaw + Math.PI;
+    }
+
+    this.playerRig.root.updateMatrixWorld(true);
+    this.weaponSys.getMuzzleWorldPosition(this._muzzleWorld);
+    this.camera.getWorldDirection(this._camDir);
+
+    const tPlayer = Math.max(
+      0,
+      (this.playerState.x - this.camera.position.x) * this._camDir.x +
+        (this.playerState.y + 1.35 - this.camera.position.y) * this._camDir.y +
+        (this.playerState.z - this.camera.position.z) * this._camDir.z,
+    );
+    const ox = this.camera.position.x + this._camDir.x * tPlayer;
+    const oy = this.camera.position.y + this._camDir.y * tPlayer;
+    const oz = this.camera.position.z + this._camDir.z * tPlayer;
+
+    const spec = WEAPON_SPECS[this.weaponState.activeId];
+    const hit = raycastShootableTargets(
+      ox,
+      oy,
+      oz,
+      this._camDir.x,
+      this._camDir.y,
+      this._camDir.z,
+      this.weaponSys.getShootableTargets(),
+      spec.range,
+    );
+
+    const endX = hit ? hit.hitX : ox + this._camDir.x * spec.range;
+    const endY = hit ? hit.hitY : oy + this._camDir.y * spec.range;
+    const endZ = hit ? hit.hitZ : oz + this._camDir.z * spec.range;
+
+    this.weaponSys.triggerShotEffect(
+      this._muzzleWorld.x,
+      this._muzzleWorld.y,
+      this._muzzleWorld.z,
+      endX,
+      endY,
+      endZ,
+      hit !== null,
+    );
+    this.audio.playWeaponShot(this.weaponState.activeId);
+    this.npcMgr.notifyEventNear(this.playerState.x, this.playerState.z, 22, 1.4);
+
+    if (hit) {
+      const targetInfo = this.weaponSys.registerTargetHit(hit.targetId);
+      const isNew = !this.weaponState.hitTargetIds.has(hit.targetId);
+      this.weaponState.hitTargetIds.add(hit.targetId);
+      const reward = isNew ? 25 : 10;
+      this.money += reward;
+      this.audio.playTargetHit(hit.dist);
+      this.showToast(
+        `إصابة ${targetInfo?.labelAr ?? 'الهدف'}! (+$${reward}) · ${this.weaponState.hitTargetIds.size}/${this.weaponState.totalTargets}`,
+      );
+    }
+
+    this.pushHudSnapshot(true);
+  }
+
+  public reloadActiveWeapon(): void {
+    if (this.gameState !== 'playing' || this.activeVehicleId) return;
+    this.audio.unlock();
+    if (startWeaponReload(this.weaponState, false)) {
+      this.audio.playWeaponReload();
+      this.pushHudSnapshot(true);
+    }
+  }
+
+  public switchWeapon(target?: WeaponId): void {
+    if (this.activeVehicleId) return;
+    this.audio.unlock();
+    const prev = this.weaponState.activeId;
+    const next = switchActiveWeapon(this.weaponState, target);
+    this.weaponSys.setActiveWeapon(next);
+    if (next !== prev) {
+      this.audio.playInteract();
+      this.showToast(`السلاح النشط: ${WEAPON_SPECS[next].nameAr} · ${WEAPON_SPECS[next].nameEn}`);
+    }
+    this.pushHudSnapshot(true);
   }
 
   public triggerSafeRespawn(): void {
@@ -494,6 +642,10 @@ export class OpenWorldEngine {
     this.touchDrive = { throttle: 0, steer: 0, brake: false };
     this.autoSprintLocked = false;
     this.playerRig.setVisible(true);
+    this.weaponState = createInitialWeaponState(WORLD_TARGETS.length);
+    this.weaponSys.setActiveWeapon(this.weaponState.activeId);
+    this.weaponSys.setEquippedVisible(true);
+    this.weaponSys.resetTargets();
     this.playerState = createInitialPlayerState(0, 4);
     this.discoveredIds = new Set(['outpost-alpha']);
     this.discoveredHiddenIds.clear();
@@ -723,6 +875,7 @@ export class OpenWorldEngine {
         environmentVolume: audio.environmentVolume,
         vehicleVolume: audio.vehicleVolume,
         characterVolume: audio.characterVolume,
+        weaponsVolume: audio.weaponsVolume ?? 0.8,
       },
       settings: uiSettings,
     };
@@ -767,7 +920,16 @@ export class OpenWorldEngine {
     ) {
       e.preventDefault();
     }
-    if (!e.repeat && (e.code === 'Space' || e.code === 'KeyE' || e.code === 'KeyF' || e.code === 'KeyR')) {
+    if (
+      !e.repeat &&
+      (e.code === 'Space' ||
+        e.code === 'KeyE' ||
+        e.code === 'KeyF' ||
+        e.code === 'KeyR' ||
+        e.code === 'KeyQ' ||
+        e.code === 'Digit1' ||
+        e.code === 'Digit2')
+    ) {
       this.audio.unlock();
     }
     if (!e.repeat && e.code === 'Space' && !this.activeVehicleId) {
@@ -780,7 +942,16 @@ export class OpenWorldEngine {
       this.toggleVehicle();
     }
     if (!e.repeat && e.code === 'KeyR') {
-      this.triggerSafeRespawn();
+      this.reloadActiveWeapon();
+    }
+    if (!e.repeat && e.code === 'KeyQ') {
+      this.switchWeapon();
+    }
+    if (!e.repeat && e.code === 'Digit1') {
+      this.switchWeapon('pistol');
+    }
+    if (!e.repeat && e.code === 'Digit2') {
+      this.switchWeapon('carbine');
     }
     this.keys.add(e.code);
   };
@@ -801,6 +972,7 @@ export class OpenWorldEngine {
     this.isDraggingCam = true;
     this.lastPointerX = e.clientX;
     this.lastPointerY = e.clientY;
+    this.pointerDownPos = { x: e.clientX, y: e.clientY };
   };
 
   private onPointerMove = (e: PointerEvent) => {
@@ -818,8 +990,19 @@ export class OpenWorldEngine {
     }
   };
 
-  private onPointerUp = () => {
+  private onPointerUp = (e: PointerEvent) => {
+    const wasDragging = this.isDraggingCam;
     this.isDraggingCam = false;
+    if (
+      wasDragging &&
+      this.gameState === 'playing' &&
+      !this.activeVehicleId &&
+      e.button === 0 &&
+      e.pointerType !== 'touch' &&
+      Math.hypot(e.clientX - this.pointerDownPos.x, e.clientY - this.pointerDownPos.y) < 6
+    ) {
+      this.fireActiveWeapon();
+    }
   };
 
   private onWheel = (e: WheelEvent) => {
@@ -892,8 +1075,12 @@ export class OpenWorldEngine {
         }
       }
 
-      this.stepFrame(dt, now);
+      this.stepFrame(dt, now, rawDt);
       this.renderer.render(this.scene, this.camera);
+      if (!this.readySent) {
+        this.readySent = true;
+        this.callbacks.onReady?.();
+      }
 
       if (this.isSoftwareGl) {
         this.afterDraw(tick);
@@ -933,7 +1120,7 @@ export class OpenWorldEngine {
     this.frameId = window.setTimeout(poll, 5);
   }
 
-  private stepFrame(dt: number, nowMs: number): void {
+  private stepFrame(dt: number, nowMs: number, rawDt: number): void {
     if (this.gameState !== 'paused') {
       this.elapsed += dt;
       this.timeOfDay = (this.timeOfDay + dt * this.dayCycleSpeed) % 24;
@@ -950,9 +1137,33 @@ export class OpenWorldEngine {
     const sunAngle = ((this.timeOfDay - 6) / 24) * Math.PI * 2;
     const daylight = THREE.MathUtils.clamp((Math.sin(sunAngle) + 0.18) / 0.55, 0, 1);
 
-    for (let i = 0; i < this.landmarks.lanternLights.length; i++) {
-      this.landmarks.lanternLights[i].intensity = (1 - daylight) * 2.1 + 0.35;
+    // Dynamic PointLight culling: enable only nearest 3 lights within 46m during dusk/night
+    const pxLight = this.playerState.x;
+    const pzLight = this.playerState.z;
+    const nightBoost = (1 - daylight) * 1.3 + 0.22;
+    if (daylight >= 0.92) {
+      for (let i = 0; i < this.lightSlots.length; i++) {
+        this.lightSlots[i].light.visible = false;
+      }
+    } else {
+      for (let i = 0; i < this.lightSlots.length; i++) {
+        const l = this.lightSlots[i].light;
+        const dx = (l.userData.wx as number) - pxLight;
+        const dz = (l.userData.wz as number) - pzLight;
+        this.lightSlots[i].distSq = dx * dx + dz * dz;
+        l.visible = false;
+      }
+      this.lightSlots.sort((a, b) => a.distSq - b.distSq);
+      const maxLights = this.settings.preset === 'low' ? 1 : 3;
+      const maxRangeSq = 46 * 46;
+      for (let i = 0; i < Math.min(maxLights, this.lightSlots.length); i++) {
+        const slot = this.lightSlots[i];
+        if (slot.distSq > maxRangeSq) break;
+        slot.light.visible = true;
+        slot.light.intensity = ((slot.light.userData.baseIntensity as number) || 1.8) * nightBoost;
+      }
     }
+
     for (let i = 0; i < this.landmarks.fireMeshes.length; i++) {
       const m = this.landmarks.fireMeshes[i];
       if (m.visible) {
@@ -977,12 +1188,37 @@ export class OpenWorldEngine {
     }
 
     if (this.gameState === 'playing') {
-      // Update living NPCs with building & parked vehicle avoidance
+      const autoRes = stepAutoQualityGovernor(
+        this.autoGov,
+        rawDt,
+        this.fpsCap,
+        this.isSoftwareGl,
+      );
+      if (autoRes.nextPreset) {
+        this.applyResolvedQuality(autoRes.nextPreset, true);
+        this.callbacks.onGraphicsChange?.({ ...this.settings });
+        this.showToast(`تم تعديل الجودة تلقائيًا (${autoRes.nextPreset.toUpperCase()}) لتحسين السلاسة`);
+      }
+
+      if (stepWeaponTimers(this.weaponState, dt)) {
+        this.pushHudSnapshot(true);
+      }
+      this.weaponSys.update(dt);
+
+      // Zero-GC collider assembly for NPCs & player
+      const vehCols = this.vehicleMgr.getVehicleColliders(null);
+      const lmCols = this.landmarks.circleColliders;
+      const tgtCols = this.weaponSys.getTargetColliders();
+      this.npcCircles.length = 0;
+      for (let i = 0; i < lmCols.length; i++) this.npcCircles.push(lmCols[i]);
+      for (let i = 0; i < tgtCols.length; i++) this.npcCircles.push(tgtCols[i]);
+      for (let i = 0; i < vehCols.length; i++) this.npcCircles.push(vehCols[i]);
+
       this.npcMgr.update(
         dt,
         this.playerState.x,
         this.playerState.z,
-        [...this.landmarks.circleColliders, ...this.vehicleMgr.getVehicleColliders(null)],
+        this.npcCircles,
         this.landmarks.boxColliders,
       );
 
@@ -996,12 +1232,20 @@ export class OpenWorldEngine {
       const focusX = this.playerState.x;
       const focusZ = this.playerState.z;
 
-      const nearbyCircles = [
-        ...this.landmarks.circleColliders,
-        ...this.npcMgr.getColliders(),
-        ...this.vehicleMgr.getVehicleColliders(this.activeVehicleId),
-        ...this.chunkMgr.getCollidersNear(focusX, focusZ, 20),
-      ];
+      this.nearbyChunkCircles.length = 0;
+      this.chunkMgr.getCollidersNear(focusX, focusZ, 20, this.nearbyChunkCircles);
+      const npcColList = this.npcMgr.getColliders();
+
+      this.frameCircles.length = 0;
+      for (let i = 0; i < lmCols.length; i++) this.frameCircles.push(lmCols[i]);
+      for (let i = 0; i < tgtCols.length; i++) this.frameCircles.push(tgtCols[i]);
+      for (let i = 0; i < npcColList.length; i++) this.frameCircles.push(npcColList[i]);
+      for (let i = 0; i < vehCols.length; i++) {
+        if (vehCols[i].id !== this.activeVehicleId) this.frameCircles.push(vehCols[i]);
+      }
+      for (let i = 0; i < this.nearbyChunkCircles.length; i++) {
+        this.frameCircles.push(this.nearbyChunkCircles[i]);
+      }
 
       if (this.activeVehicleId) {
         const veh = this.vehicleMgr.getVehicleById(this.activeVehicleId);
@@ -1015,7 +1259,7 @@ export class OpenWorldEngine {
           { throttle, steer, brake: brakeHeld },
           dt,
           daylight,
-          nearbyCircles,
+          this.frameCircles,
           this.landmarks.boxColliders,
           focusX,
           focusZ,
@@ -1079,7 +1323,7 @@ export class OpenWorldEngine {
             jumpJustPressed,
           },
           dt,
-          nearbyCircles,
+          this.frameCircles,
           this.landmarks.boxColliders,
         );
 
@@ -1095,7 +1339,7 @@ export class OpenWorldEngine {
           { throttle: 0, steer: 0, brake: true },
           dt,
           daylight,
-          nearbyCircles,
+          this.frameCircles,
           this.landmarks.boxColliders,
           focusX,
           focusZ,
@@ -1103,7 +1347,20 @@ export class OpenWorldEngine {
         this.audio.updateVehicleEngine(false, 0, 0, false);
 
         this.chunkMgr.updateAround(this.playerState.x, this.playerState.z, this.settings, false);
-        this.playerRig.updateAnimation(this.playerState, dt, this.elapsed);
+        const reloadProgress =
+          this.weaponState.isReloading && this.weaponState.reloadDuration > 0
+            ? Math.min(
+                1,
+                Math.max(0, 1 - this.weaponState.reloadTimer / this.weaponState.reloadDuration),
+              )
+            : 0;
+        this.playerRig.updateAnimation(this.playerState, dt, this.elapsed, {
+          armed: true,
+          aimHoldTimer: this.weaponState.aimHoldTimer,
+          fireAnimTimer: this.weaponState.fireAnimTimer,
+          isReloading: this.weaponState.isReloading,
+          reloadProgress,
+        });
         this.cameraRig.update(
           this.camera,
           this.playerState.x,
@@ -1274,6 +1531,7 @@ export class OpenWorldEngine {
       questMarkers: getGarageQuestMarkers(this.garageQuest),
       vehicles: vehSnaps,
       remotePlayers: this.remotePlayerMgr.getMapMarkers(),
+      weapon: toWeaponSnapshot(this.weaponState),
       toastMessage: this.toastMessage,
     });
   }
@@ -1285,6 +1543,7 @@ export class OpenWorldEngine {
     this.resizeObserver.disconnect();
     this.unbindEvents();
     this.audio.dispose();
+    this.weaponSys.dispose();
     this.sparePartDisposables.forEach((d) => d.dispose());
     this.chunkMgr.dispose();
     this.npcMgr.dispose();
